@@ -11,7 +11,7 @@ This is an independent project. It is not affiliated with, endorsed by, or suppo
 
 ## Install
 
-Requires Pi 1.6.0 or newer.
+Requires Pi 1.7.0 or newer.
 
 ```bash
 pi install git:github.com/Electivus/pi-github-copilot-compat
@@ -58,6 +58,20 @@ This applies to the models the extension converts to Chat Completions, such as C
 A credential created before version 0.2.0 has no levels stored. They appear after the next token refresh, or after signing in again.
 
 Copilot does not return the reasoning text for every model, so Pi may show no thinking block even though the model reasoned and the tokens were counted.
+
+Copilot can send a `reasoning_opaque` value with a reply. Later requests send that value back with the reply.
+
+### Thinking level on WebSocket models
+
+A `-ws` model of the GPT-6 family sends the thinking level as `configuration_update` items in the request's input. Its `reasoning.effort` stays the same in every request, because Copilot drops the whole prompt cache when `reasoning.effort` changes. Pi's built-in catalog decides which models work this way. The other `-ws` models send the level in `reasoning.effort`.
+
+Measured over the WebSocket on `gpt-6-luna-ws` in December 2026, one run each:
+
+| Check | Level in `configuration_update` items | Level in `reasoning.effort` |
+| --- | --- | --- |
+| Output tokens for one prompt at `low` | 801 | 1,149 |
+| Output tokens for the same prompt at `xhigh` | 35,599 | 36,686 |
+| Cache read after a change from `high` to `low`, on a 43,000-token prompt | 42,919 tokens | 0 tokens |
 
 ### Context size
 

@@ -328,6 +328,36 @@ test("a converted model sends only the reasoning effort Copilot declared for it"
 	assert.deepEqual(efforts, ["high", undefined, undefined, undefined]);
 });
 
+test("a converted model sends Copilot's reasoning_opaque back with the reply it came from", async () => {
+	const { provider, credentials, models } = setup();
+	await credentials.modify(provider.id, async () => fakeCredential({ reasoningEffortLevels: { [claude]: ["high"] } }));
+	const model = models.getModel(provider.id, claude);
+	assert.ok(model);
+	const earlierReplies: unknown[] = [];
+	const fetch: typeof globalThis.fetch = async (input, init) => {
+		const payload: { messages: { role: string }[] } = await new Request(input, init).json();
+		earlierReplies.push(payload.messages.find(({ role }) => role === "assistant"));
+		const chunks = [
+			{ id: "fake-chunk", choices: [{ index: 0, delta: { reasoning_text: "fake reasoning" } }] },
+			{ id: "fake-chunk", choices: [{ index: 0, delta: { reasoning_opaque: "fake-opaque" } }] },
+			{ id: "fake-chunk", choices: [{ index: 0, delta: { content: "ok" }, finish_reason: "stop" }] },
+		];
+		return new Response(`${chunks.map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`).join("")}data: [DONE]\n\n`, {
+			headers: { "Content-Type": "text/event-stream" },
+		});
+	};
+	const context: Context = { messages: [{ role: "user", timestamp: 0, content: "Hello" }] };
+	const reply = await models.completeSimple(model, context, { fetch, reasoning: "high" });
+	context.messages.push(reply, { role: "user", timestamp: 1, content: "Again" });
+	await models.completeSimple(model, context, { fetch, reasoning: "high" });
+	assert.equal(earlierReplies[0], undefined);
+	assert.partialDeepStrictEqual(earlierReplies[1], {
+		content: "ok",
+		reasoning_text: "fake reasoning",
+		reasoning_opaque: "fake-opaque",
+	});
+});
+
 test("long cache retention marks a Claude request's system prompt and last message for one hour", async (t) => {
 	const { provider, credentials, models } = setup();
 	await credentials.modify(provider.id, async () => fakeCredential());
@@ -513,4 +543,66 @@ test("a WebSocket model sends its wire ID, streams tools, and never uses HTTP", 
 	assert.equal(sent, 2);
 	assert.equal(connected, 2);
 	assert.equal(fetch.mock.callCount(), 0);
+});
+
+test("a WebSocket model sends a thinking level change as configuration_update items", async (t) => {
+	const { provider, credentials, models } = setup();
+	await credentials.modify(provider.id, async () =>
+		fakeCredential({
+			availableModelIds: [websocketOnly],
+			chatCompletionsModelIds: [],
+			webSocketModelIds: [websocketOnly],
+		}),
+	);
+	const [model] = await models.getAvailable(provider.id);
+	assert.equal(model.id, websocketAlias);
+
+	type Frame = { reasoning?: { effort?: string }; input: { type?: string; reasoning?: { effort?: string } }[] };
+	const frames: Frame[] = [];
+	const message = {
+		type: "message",
+		id: "msg_fixture",
+		role: "assistant",
+		status: "completed",
+		content: [{ type: "output_text", text: "ok", annotations: [] }],
+	};
+	class FixtureSocket extends EventTarget {
+		constructor() {
+			super();
+			queueMicrotask(() => this.dispatchEvent(new Event("open")));
+		}
+
+		send(frame: string) {
+			frames.push(JSON.parse(frame));
+			queueMicrotask(() => {
+				for (const event of [
+					{ type: "response.output_item.added", output_index: 0, item: { ...message, content: [] } },
+					{ type: "response.output_item.done", output_index: 0, item: message },
+					{ type: "response.completed", response: { status: "completed", output: [message] } },
+				]) {
+					this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(event) }));
+				}
+			});
+		}
+
+		close() {}
+	}
+	const nativeSocket = globalThis.WebSocket;
+	Object.defineProperty(globalThis, "WebSocket", { value: FixtureSocket });
+	t.after(() => Object.defineProperty(globalThis, "WebSocket", { value: nativeSocket }));
+	const fetch: typeof globalThis.fetch = () => Promise.reject(new Error("Unexpected HTTPS request"));
+	const signal = AbortSignal.timeout(5_000);
+	const context: Context = { messages: [{ role: "user", content: "Hello", timestamp: 0 }] };
+	const reply = await models.completeSimple(model, context, { fetch, signal, reasoning: "high" });
+	assert.equal(reply.stopReason, "stop", reply.errorMessage ?? "unexpected stop reason");
+	context.messages.push(reply, { role: "user", content: "Again", timestamp: 1 });
+	await models.completeSimple(model, context, { fetch, signal, reasoning: "low" });
+
+	const levels = frames.map(({ input }) =>
+		input.flatMap((item) => (item.type === "configuration_update" ? [item.reasoning?.effort] : [])),
+	);
+	assert.deepEqual(levels, [["high"], ["high", "low"]]);
+	// Copilot drops the prompt cache when reasoning.effort changes, so both frames carry the same one.
+	assert.ok(frames[0].reasoning?.effort);
+	assert.equal(frames[1].reasoning?.effort, frames[0].reasoning?.effort);
 });

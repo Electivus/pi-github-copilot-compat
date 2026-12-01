@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.5.0]
+
+### Changed
+
+- Requires Pi 1.7.0.
+- With Pi 1.7.0, a converted model sends Copilot's `reasoning_opaque` value back with the reply it came from. Pi 1.6.0 dropped the value.
+- With Pi 1.7.0, a `-ws` model of the GPT-6 family sends the thinking level as `configuration_update` items, so a level change keeps the prompt cache. Checked over the WebSocket on `gpt-6-luna-ws`.
+
 ## [0.4.0]
 
 ### Changed
