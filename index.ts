@@ -28,7 +28,11 @@ type CatalogRoutes = {
 	webSocketModelIds: string[];
 	// Per model ID, the reasoning_effort values Copilot accepts on Chat Completions.
 	reasoningEffortLevels: Record<string, string[]>;
+	contextWindows: ContextWindows;
 };
+
+// Per Copilot model ID: the full prompt budget, and the size Copilot recommends when that is smaller.
+type ContextWindows = Record<string, { full: number; recommended?: number }>;
 
 const EFFORT_LEVELS = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
 
@@ -71,19 +75,11 @@ export function createCopilotCompatProvider(): Provider<CopilotApi> {
 			if (marksCache) markLongCache(payload);
 		});
 	};
-	const models = catalog.flatMap((model): Model<CopilotApi>[] => {
+	for (const model of catalog) {
 		if (!hasApi(model, "openai-completions")) convertedIds.add(model.id);
 		if (hasApi(model, "anthropic-messages")) claudeIds.add(model.id);
-		const exposed: Model<CopilotApi>[] = [chatCompletionsModel(model)];
-		if (hasApi(model, "openai-responses")) {
-			exposed.push({ ...model, id: `${model.id}-ws`, provider: id, name: `${model.name} (WebSocket)` });
-		}
-		return exposed.flatMap((variant) => {
-			const sized = contextSizes(variant);
-			for (const { id: variantId } of sized) if (variantId !== model.id) catalogIds.set(variantId, model.id);
-			return sized;
-		});
-	});
+		for (const suffix of ["-long", "-ws", "-ws-long"]) catalogIds.set(`${model.id}${suffix}`, model.id);
+	}
 	const webSocketOptions = <T extends StreamOptions>(model: Model<Api>, context: TranscriptContext, options?: T) => {
 		const wireId = catalogIds.get(model.id);
 		if (!wireId) throw new Error(`Unknown Copilot WebSocket model: ${model.id}`);
@@ -93,7 +89,8 @@ export function createCopilotCompatProvider(): Provider<CopilotApi> {
 			maxRetries: 0,
 		};
 	};
-	return createProvider<CopilotApi>({
+	let current = exposedModels(catalog, undefined);
+	const provider = createProvider<CopilotApi>({
 		id,
 		name,
 		baseUrl: copilot.baseUrl,
@@ -117,7 +114,7 @@ export function createCopilotCompatProvider(): Provider<CopilotApi> {
 				},
 			},
 		},
-		models,
+		models: current,
 		filterModels(models, credential) {
 			if (credential?.type !== "oauth" || credential.expires <= Date.now()) return [];
 			const allowed = allowedRoutes(credential);
@@ -154,6 +151,39 @@ export function createCopilotCompatProvider(): Provider<CopilotApi> {
 			},
 		},
 	});
+	// The sizes depend on the credential, which only a refresh sees. A refresh needs no network.
+	return {
+		...provider,
+		getModels: () => current,
+		getAllModels: () => current,
+		async refreshModels(context) {
+			const next = exposedModels(catalog, contextWindowsOf(context.credential));
+			await context.publish({ update: () => (current = next) });
+		},
+	};
+}
+
+// Each catalog model as a Chat Completions entry and, for a Responses model, a `-ws` entry, sized by the
+// credential's windows, or by the price tiers when the credential has none for the model.
+function exposedModels(catalog: readonly Model<Api>[], windows: ContextWindows | undefined): Model<CopilotApi>[] {
+	return catalog.flatMap((model) => {
+		const exposed: Model<CopilotApi>[] = [chatCompletionsModel(model)];
+		if (hasApi(model, "openai-responses")) {
+			exposed.push({ ...model, id: `${model.id}-ws`, provider: id, name: `${model.name} (WebSocket)` });
+		}
+		const window = windows?.[model.id];
+		return exposed.flatMap((variant) => (window ? sizedByWindow(variant, window) : contextSizes(variant)));
+	});
+}
+
+// The plain entry holds the recommended size, so Pi compacts early, and `-long` holds the whole prompt budget.
+function sizedByWindow<M extends Model<Api>>(model: M, window: ContextWindows[string]): M[] {
+	const size = (contextWindow: number) => ({ contextWindow, maxTokens: Math.min(model.maxTokens, contextWindow) });
+	if (window.recommended === undefined) return [{ ...model, ...size(window.full) }];
+	return [
+		{ ...model, ...size(window.recommended) },
+		{ ...model, ...size(window.full), id: `${model.id}-long`, name: `${model.name} (long context)` },
+	];
 }
 
 function chatCompletionsModel(model: Model<Api>): Model<"openai-completions"> {
@@ -253,7 +283,12 @@ async function withCatalog(
 		throw new Error("GitHub Copilot OAuth failed");
 	}
 
-	let routes: CatalogRoutes = { chatCompletionsModelIds: [], webSocketModelIds: [], reasoningEffortLevels: {} };
+	let routes: CatalogRoutes = {
+		chatCompletionsModelIds: [],
+		webSocketModelIds: [],
+		reasoningEffortLevels: {},
+		contextWindows: {},
+	};
 	try {
 		signal.throwIfAborted();
 		const { baseUrl, apiKey, headers: authHeaders } = await oauth.toAuth(credential);
@@ -301,6 +336,7 @@ function readCatalogRoutes(payload: unknown, availableModelIds: unknown): Catalo
 	const chatCompletions = new Set<string>();
 	const webSocket = new Set<string>();
 	const efforts = new Map<string, string[]>();
+	const windows = new Map<string, ContextWindows[string]>();
 	const available = new Set(stringList(availableModelIds));
 	for (const raw of Array.isArray(data) ? data : []) {
 		const item = asRecord(raw);
@@ -312,6 +348,7 @@ function readCatalogRoutes(payload: unknown, availableModelIds: unknown): Catalo
 			chatCompletions.delete(item.id);
 			webSocket.delete(item.id);
 			efforts.delete(item.id);
+			windows.delete(item.id);
 		} else if (available.has(item.id)) {
 			const endpoints = stringList(item.supported_endpoints);
 			if (endpoints.includes("/chat/completions")) {
@@ -320,13 +357,54 @@ function readCatalogRoutes(payload: unknown, availableModelIds: unknown): Catalo
 				if (levels.length > 0) efforts.set(item.id, [...levels]);
 			}
 			if (endpoints.includes("ws:/responses")) webSocket.add(item.id);
+			const window = readContextWindow(item);
+			if (window) windows.set(item.id, window);
 		}
 	}
 	return {
 		chatCompletionsModelIds: [...chatCompletions],
 		webSocketModelIds: [...webSocket],
 		reasoningEffortLevels: Object.fromEntries(efforts),
+		contextWindows: Object.fromEntries(windows),
 	};
+}
+
+function positive(value: unknown): number | undefined {
+	return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
+// VS Code's rule: the full prompt budget leaves room for the output inside the context window. A model
+// that bills a long-context tier gets its whole window as the base. The recommended size is the first
+// tier's prompt limit, which an earlier catalog spelled `context_max`.
+function readContextWindow(item: Record<string, unknown>): ContextWindows[string] | undefined {
+	const limits = asRecord(asRecord(item.capabilities)?.limits);
+	const prices = asRecord(asRecord(item.billing)?.token_prices);
+	const contextWindow = positive(limits?.max_context_window_tokens);
+	const base =
+		prices?.long_context !== undefined && contextWindow !== undefined
+			? contextWindow
+			: (positive(limits?.max_prompt_tokens) ?? contextWindow);
+	if (base === undefined) return undefined;
+	const output = Math.floor(Math.min(positive(limits?.max_output_tokens) ?? 4096, base * 0.15));
+	const full = Math.min(base, (contextWindow ?? base + output) - output);
+	if (full <= 0) return undefined;
+	const tier = asRecord(prices?.default);
+	const recommended = positive(tier?.max_prompt_tokens) ?? positive(tier?.context_max);
+	return recommended !== undefined && recommended < full ? { full, recommended } : { full };
+}
+
+function contextWindowsOf(credential: unknown): ContextWindows | undefined {
+	const stored = asRecord(asRecord(credential)?.contextWindows);
+	if (!stored) return undefined;
+	const windows: ContextWindows = {};
+	for (const [modelId, value] of Object.entries(stored)) {
+		const window = asRecord(value);
+		const full = positive(window?.full);
+		if (full === undefined) continue;
+		const recommended = positive(window?.recommended);
+		windows[modelId] = recommended !== undefined && recommended < full ? { full, recommended } : { full };
+	}
+	return windows;
 }
 
 function effortLevels(credential: OAuthCredential): Map<string, ReadonlySet<string>> {

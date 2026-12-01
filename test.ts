@@ -328,6 +328,36 @@ test("a converted model sends only the reasoning effort Copilot declared for it"
 	assert.deepEqual(efforts, ["high", undefined, undefined, undefined]);
 });
 
+test("a converted model sends Copilot's reasoning_opaque back with the reply it came from", async () => {
+	const { provider, credentials, models } = setup();
+	await credentials.modify(provider.id, async () => fakeCredential({ reasoningEffortLevels: { [claude]: ["high"] } }));
+	const model = models.getModel(provider.id, claude);
+	assert.ok(model);
+	const earlierReplies: unknown[] = [];
+	const fetch: typeof globalThis.fetch = async (input, init) => {
+		const payload: { messages: { role: string }[] } = await new Request(input, init).json();
+		earlierReplies.push(payload.messages.find(({ role }) => role === "assistant"));
+		const chunks = [
+			{ id: "fake-chunk", choices: [{ index: 0, delta: { reasoning_text: "fake reasoning" } }] },
+			{ id: "fake-chunk", choices: [{ index: 0, delta: { reasoning_opaque: "fake-opaque" } }] },
+			{ id: "fake-chunk", choices: [{ index: 0, delta: { content: "ok" }, finish_reason: "stop" }] },
+		];
+		return new Response(`${chunks.map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`).join("")}data: [DONE]\n\n`, {
+			headers: { "Content-Type": "text/event-stream" },
+		});
+	};
+	const context: Context = { messages: [{ role: "user", timestamp: 0, content: "Hello" }] };
+	const reply = await models.completeSimple(model, context, { fetch, reasoning: "high" });
+	context.messages.push(reply, { role: "user", timestamp: 1, content: "Again" });
+	await models.completeSimple(model, context, { fetch, reasoning: "high" });
+	assert.equal(earlierReplies[0], undefined);
+	assert.partialDeepStrictEqual(earlierReplies[1], {
+		content: "ok",
+		reasoning_text: "fake reasoning",
+		reasoning_opaque: "fake-opaque",
+	});
+});
+
 test("long cache retention marks a Claude request's system prompt and last message for one hour", async (t) => {
 	const { provider, credentials, models } = setup();
 	await credentials.modify(provider.id, async () => fakeCredential());
@@ -513,4 +543,166 @@ test("a WebSocket model sends its wire ID, streams tools, and never uses HTTP", 
 	assert.equal(sent, 2);
 	assert.equal(connected, 2);
 	assert.equal(fetch.mock.callCount(), 0);
+});
+
+test("a WebSocket model sends a thinking level change as configuration_update items", async (t) => {
+	const { provider, credentials, models } = setup();
+	await credentials.modify(provider.id, async () =>
+		fakeCredential({
+			availableModelIds: [websocketOnly],
+			chatCompletionsModelIds: [],
+			webSocketModelIds: [websocketOnly],
+		}),
+	);
+	const [model] = await models.getAvailable(provider.id);
+	assert.equal(model.id, websocketAlias);
+
+	type Frame = { reasoning?: { effort?: string }; input: { type?: string; reasoning?: { effort?: string } }[] };
+	const frames: Frame[] = [];
+	const message = {
+		type: "message",
+		id: "msg_fixture",
+		role: "assistant",
+		status: "completed",
+		content: [{ type: "output_text", text: "ok", annotations: [] }],
+	};
+	class FixtureSocket extends EventTarget {
+		constructor() {
+			super();
+			queueMicrotask(() => this.dispatchEvent(new Event("open")));
+		}
+
+		send(frame: string) {
+			frames.push(JSON.parse(frame));
+			queueMicrotask(() => {
+				for (const event of [
+					{ type: "response.output_item.added", output_index: 0, item: { ...message, content: [] } },
+					{ type: "response.output_item.done", output_index: 0, item: message },
+					{ type: "response.completed", response: { status: "completed", output: [message] } },
+				]) {
+					this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(event) }));
+				}
+			});
+		}
+
+		close() {}
+	}
+	const nativeSocket = globalThis.WebSocket;
+	Object.defineProperty(globalThis, "WebSocket", { value: FixtureSocket });
+	t.after(() => Object.defineProperty(globalThis, "WebSocket", { value: nativeSocket }));
+	const fetch: typeof globalThis.fetch = () => Promise.reject(new Error("Unexpected HTTPS request"));
+	const signal = AbortSignal.timeout(5_000);
+	const context: Context = { messages: [{ role: "user", content: "Hello", timestamp: 0 }] };
+	const reply = await models.completeSimple(model, context, { fetch, signal, reasoning: "high" });
+	assert.equal(reply.stopReason, "stop", reply.errorMessage ?? "unexpected stop reason");
+	context.messages.push(reply, { role: "user", content: "Again", timestamp: 1 });
+	await models.completeSimple(model, context, { fetch, signal, reasoning: "low" });
+
+	const levels = frames.map(({ input }) =>
+		input.flatMap((item) => (item.type === "configuration_update" ? [item.reasoning?.effort] : [])),
+	);
+	assert.deepEqual(levels, [["high"], ["high", "low"]]);
+	// Copilot drops the prompt cache when reasoning.effort changes, so both frames carry the same one.
+	assert.ok(frames[0].reasoning?.effort);
+	assert.equal(frames[1].reasoning?.effort, frames[0].reasoning?.effort);
+});
+
+const opus = "claude-opus-5.5";
+const opusLimits = {
+	capabilities: { limits: { max_context_window_tokens: 1_000_000, max_prompt_tokens: 1_000_000, max_output_tokens: 128_000 } },
+	billing: { token_prices: { default: { context_max: 200_000 }, long_context: { context_max: 1_000_000 } } },
+};
+
+test("catalog limits and price tiers become the credential's context windows", async (t) => {
+	const oauth = createCopilotCompatProvider().auth.oauth;
+	assert.ok(oauth);
+	t.mock.method(globalThis, "fetch", async (input: FetchInput, init?: RequestInit) => {
+		const request = new Request(input, init);
+		if (request.url === "https://api.github.com/copilot_internal/v2/token") return tokenResponse(token);
+		assert.equal(request.url, `https://${catalogHost}/models`);
+		if (request.redirect !== "error") {
+			return catalogResponse(...[opus, "grok-4.7", responsesOnly, noTools, claude].map((id) => modelEntry(id)));
+		}
+		return catalogResponse(
+			{ ...modelEntry(opus, [modelPath]), ...opusLimits },
+			{
+				...modelEntry("grok-4.7", [modelPath]),
+				capabilities: { limits: { max_context_window_tokens: 500_000, max_prompt_tokens: 372_000, max_output_tokens: 128_000 } },
+				billing: { token_prices: { default: { max_prompt_tokens: 200_000 }, long_context: {} } },
+			},
+			{
+				...modelEntry(responsesOnly, ["/responses"]),
+				capabilities: { limits: { max_context_window_tokens: 400_000, max_prompt_tokens: 272_000, max_output_tokens: 128_000 } },
+				billing: { token_prices: { default: { context_max: 272_000 } } },
+			},
+			{
+				...modelEntry(noTools, [modelPath]),
+				capabilities: { limits: { max_context_window_tokens: 200_000, max_prompt_tokens: 136_000, max_output_tokens: 64_000 } },
+				billing: { token_prices: { default: { input_price: 100 } } },
+			},
+			{ ...modelEntry(claude, [modelPath]), capabilities: { limits: {} } },
+		);
+	});
+	const credential = await oauth.refresh(
+		fakeCredential({ availableModelIds: [opus, "grok-4.7", responsesOnly, noTools, claude] }),
+		AbortSignal.timeout(5_000),
+	);
+	assert.deepEqual(credential.contextWindows, {
+		[opus]: { full: 872_000, recommended: 200_000 },
+		"grok-4.7": { full: 425_000, recommended: 200_000 },
+		[responsesOnly]: { full: 272_000 },
+		[noTools]: { full: 136_000 },
+	});
+});
+
+test("Pi lists the recommended context size by default and the whole prompt budget on -long", async () => {
+	const { provider, credentials, models } = setup();
+	await credentials.modify(provider.id, async () =>
+		fakeCredential({
+			availableModelIds: [opus, noTools, websocketOnly],
+			chatCompletionsModelIds: [opus, noTools],
+			webSocketModelIds: [websocketOnly],
+			contextWindows: {
+				[opus]: { full: 872_000, recommended: 200_000 },
+				[websocketOnly]: { full: 922_000, recommended: 272_000 },
+				// A recommended size that is not smaller than the full one leaves a single entry.
+				[noTools]: { full: 136_000, recommended: 136_000 },
+			},
+		}),
+	);
+	// Before the refresh a session sees the price-tier rule.
+	assert.equal(models.getModel(provider.id, opus)?.contextWindow, 1_000_000);
+	await models.refresh({ allowNetwork: false });
+	assert.equal(models.getModel(provider.id, opus)?.contextWindow, 200_000);
+	assert.equal(models.getModel(provider.id, `${opus}-long`)?.contextWindow, 872_000);
+	assert.equal(models.getModel(provider.id, noTools)?.contextWindow, 136_000);
+	assert.equal(models.getModel(provider.id, `${noTools}-long`), undefined);
+	assert.equal(models.getModel(provider.id, websocketAlias)?.contextWindow, 272_000);
+	assert.equal(models.getModel(provider.id, `${websocketAlias}-long`)?.contextWindow, 922_000);
+	assert.deepEqual(
+		(await models.getAvailable(provider.id)).map(({ id }) => id).sort(),
+		[noTools, opus, `${opus}-long`, websocketAlias, `${websocketAlias}-long`],
+	);
+
+	const long = models.getModel(provider.id, `${opus}-long`);
+	assert.ok(long);
+	const sent: unknown[] = [];
+	const fetch: typeof globalThis.fetch = async (input, init) => {
+		const payload: { model: unknown } = await new Request(input, init).json();
+		sent.push(payload.model);
+		const chunk = { id: "fake-chunk", choices: [{ index: 0, delta: { content: "ok" }, finish_reason: "stop" }] };
+		return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, {
+			headers: { "Content-Type": "text/event-stream" },
+		});
+	};
+	const context: Context = { messages: [{ role: "user", timestamp: 0, content: "Hello" }] };
+	await models.completeSimple(long, context, { fetch });
+	await models.completeSimple(models.getModel(provider.id, opus)!, context, { fetch });
+	assert.deepEqual(sent, [opus, opus]);
+
+	// A credential without windows, as an older version stored it, keeps the price-tier rule.
+	await credentials.modify(provider.id, async () => fakeCredential({ availableModelIds: [opus] }));
+	await models.refresh({ allowNetwork: false });
+	assert.equal(models.getModel(provider.id, opus)?.contextWindow, 1_000_000);
+	assert.equal(models.getModel(provider.id, `${opus}-long`), undefined);
 });
