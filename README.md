@@ -33,11 +33,12 @@ The login is Pi's own GitHub Copilot OAuth flow, including its model-policy setu
 
 ## How it works
 
-After every login and every token refresh, the extension reads Copilot's `/models` catalog once and stores three things with the credential:
+After every login and every token refresh, the extension reads Copilot's `/models` catalog once and stores four things with the credential:
 
 - which models advertise `/chat/completions`;
 - which models advertise `ws:/responses`;
-- which `reasoning_effort` values each Chat Completions model accepts.
+- which `reasoning_effort` values each Chat Completions model accepts;
+- each model's context sizes, as [Context size](#context-size) describes.
 
 The model picker lists only the models that catalog confirmed. A model that a policy disables, or that does not support tool calls, is left out. If the catalog cannot be read, the previous lists are dropped and no model is offered until a refresh or a login reads it again.
 
