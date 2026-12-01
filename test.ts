@@ -606,3 +606,103 @@ test("a WebSocket model sends a thinking level change as configuration_update it
 	assert.ok(frames[0].reasoning?.effort);
 	assert.equal(frames[1].reasoning?.effort, frames[0].reasoning?.effort);
 });
+
+const opus = "claude-opus-5.5";
+const opusLimits = {
+	capabilities: { limits: { max_context_window_tokens: 1_000_000, max_prompt_tokens: 1_000_000, max_output_tokens: 128_000 } },
+	billing: { token_prices: { default: { context_max: 200_000 }, long_context: { context_max: 1_000_000 } } },
+};
+
+test("catalog limits and price tiers become the credential's context windows", async (t) => {
+	const oauth = createCopilotCompatProvider().auth.oauth;
+	assert.ok(oauth);
+	t.mock.method(globalThis, "fetch", async (input: FetchInput, init?: RequestInit) => {
+		const request = new Request(input, init);
+		if (request.url === "https://api.github.com/copilot_internal/v2/token") return tokenResponse(token);
+		assert.equal(request.url, `https://${catalogHost}/models`);
+		if (request.redirect !== "error") {
+			return catalogResponse(...[opus, "grok-4.7", responsesOnly, noTools, claude].map((id) => modelEntry(id)));
+		}
+		return catalogResponse(
+			{ ...modelEntry(opus, [modelPath]), ...opusLimits },
+			{
+				...modelEntry("grok-4.7", [modelPath]),
+				capabilities: { limits: { max_context_window_tokens: 500_000, max_prompt_tokens: 372_000, max_output_tokens: 128_000 } },
+				billing: { token_prices: { default: { max_prompt_tokens: 200_000 }, long_context: {} } },
+			},
+			{
+				...modelEntry(responsesOnly, ["/responses"]),
+				capabilities: { limits: { max_context_window_tokens: 400_000, max_prompt_tokens: 272_000, max_output_tokens: 128_000 } },
+				billing: { token_prices: { default: { context_max: 272_000 } } },
+			},
+			{
+				...modelEntry(noTools, [modelPath]),
+				capabilities: { limits: { max_context_window_tokens: 200_000, max_prompt_tokens: 136_000, max_output_tokens: 64_000 } },
+				billing: { token_prices: { default: { input_price: 100 } } },
+			},
+			{ ...modelEntry(claude, [modelPath]), capabilities: { limits: {} } },
+		);
+	});
+	const credential = await oauth.refresh(
+		fakeCredential({ availableModelIds: [opus, "grok-4.7", responsesOnly, noTools, claude] }),
+		AbortSignal.timeout(5_000),
+	);
+	assert.deepEqual(credential.contextWindows, {
+		[opus]: { full: 872_000, recommended: 200_000 },
+		"grok-4.7": { full: 425_000, recommended: 200_000 },
+		[responsesOnly]: { full: 272_000 },
+		[noTools]: { full: 136_000 },
+	});
+});
+
+test("Pi lists the recommended context size by default and the whole prompt budget on -long", async () => {
+	const { provider, credentials, models } = setup();
+	await credentials.modify(provider.id, async () =>
+		fakeCredential({
+			availableModelIds: [opus, noTools, websocketOnly],
+			chatCompletionsModelIds: [opus, noTools],
+			webSocketModelIds: [websocketOnly],
+			contextWindows: {
+				[opus]: { full: 872_000, recommended: 200_000 },
+				[websocketOnly]: { full: 922_000, recommended: 272_000 },
+				// A recommended size that is not smaller than the full one leaves a single entry.
+				[noTools]: { full: 136_000, recommended: 136_000 },
+			},
+		}),
+	);
+	// Before the refresh a session sees the price-tier rule.
+	assert.equal(models.getModel(provider.id, opus)?.contextWindow, 1_000_000);
+	await models.refresh({ allowNetwork: false });
+	assert.equal(models.getModel(provider.id, opus)?.contextWindow, 200_000);
+	assert.equal(models.getModel(provider.id, `${opus}-long`)?.contextWindow, 872_000);
+	assert.equal(models.getModel(provider.id, noTools)?.contextWindow, 136_000);
+	assert.equal(models.getModel(provider.id, `${noTools}-long`), undefined);
+	assert.equal(models.getModel(provider.id, websocketAlias)?.contextWindow, 272_000);
+	assert.equal(models.getModel(provider.id, `${websocketAlias}-long`)?.contextWindow, 922_000);
+	assert.deepEqual(
+		(await models.getAvailable(provider.id)).map(({ id }) => id).sort(),
+		[noTools, opus, `${opus}-long`, websocketAlias, `${websocketAlias}-long`],
+	);
+
+	const long = models.getModel(provider.id, `${opus}-long`);
+	assert.ok(long);
+	const sent: unknown[] = [];
+	const fetch: typeof globalThis.fetch = async (input, init) => {
+		const payload: { model: unknown } = await new Request(input, init).json();
+		sent.push(payload.model);
+		const chunk = { id: "fake-chunk", choices: [{ index: 0, delta: { content: "ok" }, finish_reason: "stop" }] };
+		return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, {
+			headers: { "Content-Type": "text/event-stream" },
+		});
+	};
+	const context: Context = { messages: [{ role: "user", timestamp: 0, content: "Hello" }] };
+	await models.completeSimple(long, context, { fetch });
+	await models.completeSimple(models.getModel(provider.id, opus)!, context, { fetch });
+	assert.deepEqual(sent, [opus, opus]);
+
+	// A credential without windows, as an older version stored it, keeps the price-tier rule.
+	await credentials.modify(provider.id, async () => fakeCredential({ availableModelIds: [opus] }));
+	await models.refresh({ allowNetwork: false });
+	assert.equal(models.getModel(provider.id, opus)?.contextWindow, 1_000_000);
+	assert.equal(models.getModel(provider.id, `${opus}-long`), undefined);
+});

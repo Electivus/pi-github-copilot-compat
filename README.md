@@ -75,14 +75,22 @@ Measured over the WebSocket on `gpt-6-luna-ws` in December 2026, one run each:
 
 ### Context size
 
-Copilot prices some models in two tiers: a request whose prompt passes the first tier's limit is billed at a higher rate, for the whole request. On GPT-6.1 Sol that limit is 272,000 tokens, above which input costs twice as much and output half as much again; on Claude Haiku 5.5 it is 100,000 tokens and every rate is five times higher.
+Every model defaults to the context size that Copilot's own catalog recommends for it, such as 200,000 tokens on Claude Opus 5.5 and 100,000 on Claude Haiku 5.5. The extension reads it from the first price tier's prompt limit in the catalog, at login and at each refresh.
 
-For such a model the extension lists two entries, as VS Code's context size picker does:
+When the catalog recommends a size below the whole window, the extension lists two entries, as VS Code's context size picker does:
 
-- the plain model, whose context window is the first tier's limit, so Pi compacts before a request reaches the higher rate;
-- the same model with the suffix `-long`, with the whole window. A WebSocket model's long entry ends in `-ws-long`.
+- the plain model, whose context window is the recommended size;
+- the same model with the suffix `-long`, whose context window is the whole prompt budget, computed as VS Code computes it. A WebSocket model's long entry ends in `-ws-long`.
 
-A model with one price for its whole window, such as Claude Opus 5.5, has a single entry with the whole window. The limits come from the price tiers in Pi's built-in catalog.
+A model whose catalog recommends no smaller size has a single entry with the whole prompt budget.
+
+The whole prompt budget leaves room for the reply inside the model's context window, so it is smaller than the window. On Claude Opus 5.5 the window is 1,000,000 tokens and the `-long` entry has 872,000.
+
+VS Code selects the whole window by default when the long context costs the same per token. This extension selects the smaller size anyway. A smaller window makes Pi compact earlier, so each request sends fewer tokens and costs less.
+
+Some models also bill a request above the first tier at a higher rate, for the whole request. On Claude Haiku 5.5 that limit is 100,000 tokens and every rate is five times higher. The plain entry keeps Pi under that limit.
+
+A credential from an older version has no catalog sizes. It keeps the earlier rule, which takes the limit from the price tiers in Pi's built-in catalog, until its next refresh or login. A session that was already open keeps its window until Pi starts again.
 
 ### Prompt cache
 

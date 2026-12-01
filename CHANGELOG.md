@@ -5,6 +5,8 @@
 ### Changed
 
 - Requires Pi 1.7.0.
+- Every model now defaults to the context size Copilot's catalog recommends, even when the long context costs the same per token (for example 200,000 tokens on Claude Opus 5.5). The `-long` entry has the whole prompt budget, computed as VS Code computes it. A credential from an older version keeps the price-tier rule until its next refresh or login.
+- The whole window also comes from Copilot's catalog now, not from Pi's built-in catalog. Some windows shrink: Claude Haiku 4.5 from 200,000 to 136,000 tokens, `gpt-5.3-codex` from 1,000,000 to 272,000, and Claude Opus 5.5 `-long` from 1,000,000 to 872,000.
 - With Pi 1.7.0, a converted model sends Copilot's `reasoning_opaque` value back with the reply it came from. Pi 1.6.0 dropped the value.
 - With Pi 1.7.0, a `-ws` model of the GPT-6 family sends the thinking level as `configuration_update` items, so a level change keeps the prompt cache. Checked over the WebSocket on `gpt-6-luna-ws`.
 
