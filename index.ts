@@ -23,7 +23,7 @@ import { openAICompletionsApi, openAIResponsesApi } from "@earendil-works/pi-ai/
 import { createProvider, hasApi } from "@earendil-works/pi-ai/models";
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { createFusionRouter, FUSION_MODEL_ID } from "./fusion.ts";
+import { createFusionRouter, FUSION_MODEL_ID, type FusionRouter } from "./fusion.ts";
 import { copilotResponsesWebSocketFetch } from "./websocket.ts";
 
 type CopilotApi = "openai-completions" | "openai-responses";
@@ -47,10 +47,12 @@ const id = "github-copilot-compat";
 const name = "GitHub Copilot (Chat Completions / WebSocket)";
 
 export default function (pi: ExtensionAPI) {
-	pi.registerProvider(createCopilotCompatProvider());
+	const fusion = createFusionRouter();
+	pi.registerProvider(createCopilotCompatProvider(fusion));
+	pi.on("session_compact", (_event, ctx) => fusion.compacted(ctx.sessionManager.getSessionId()));
 }
 
-export function createCopilotCompatProvider(): Provider<CopilotApi> {
+export function createCopilotCompatProvider(fusion: FusionRouter = createFusionRouter()): Provider<CopilotApi> {
 	const copilot = builtinProviders().find((provider) => provider.id === "github-copilot");
 	const oauth = copilot?.auth.oauth;
 	if (!copilot || !oauth) throw new Error("Built-in GitHub Copilot OAuth is unavailable");
@@ -97,7 +99,6 @@ export function createCopilotCompatProvider(): Provider<CopilotApi> {
 			maxRetries: 0,
 		};
 	};
-	const route = createFusionRouter();
 	const viaFusion = (
 		model: Model<Api>,
 		context: TranscriptContext,
@@ -115,7 +116,7 @@ export function createCopilotCompatProvider(): Provider<CopilotApi> {
 				);
 				if (!options?.apiKey) throw new Error("Copilot Fusion requires a Copilot token");
 				const lastUser = context.messages.findLast((message) => message.role === "user");
-				const chosen = await route({
+				const chosen = await fusion.route({
 					sessionId: options.sessionId,
 					origin: model.baseUrl,
 					headers: { ...model.headers, ...options.headers, Authorization: `Bearer ${options.apiKey}` },

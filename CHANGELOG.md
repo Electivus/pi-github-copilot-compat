@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.7.0]
+
+### Changed
+
+- A `fusion` session routes again on the first request after Pi compacts it, so a session that opened with an easy message can move to another model as the work changes. If that routing request fails, or Copilot picks a model this extension cannot reach, the session keeps the model it had and the turn runs without an error. See [Copilot Fusion](README.md#copilot-fusion).
+
 ## [0.6.0]
 
 ### Added
