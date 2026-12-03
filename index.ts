@@ -3,22 +3,27 @@
 // Models with -ws in their ID use Responses over WebSocket only. Sign in again to refresh an older catalog.
 // The picker is gated; direct model lookups and local models.json overrides are not a security boundary.
 
-import type {
-	Api,
-	Model,
-	OAuthAuth,
-	OAuthCredential,
-	OpenAICompletionsOptions,
-	Provider,
-	ProviderHeaders,
-	StreamOptions,
-	ThinkingLevelMap,
-	TranscriptContext,
+import {
+	type Api,
+	lazyStream,
+	type Model,
+	type OAuthAuth,
+	type OAuthCredential,
+	type OpenAICompletionsOptions,
+	type Provider,
+	type ProviderHeaders,
+	type ProviderStreams,
+	type SimpleStreamOptions,
+	type StreamOptions,
+	type ThinkingLevelMap,
+	type TranscriptContext,
+	type UserMessage,
 } from "@earendil-works/pi-ai";
 import { openAICompletionsApi, openAIResponsesApi } from "@earendil-works/pi-ai/compat";
 import { createProvider, hasApi } from "@earendil-works/pi-ai/models";
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { createFusionRouter, FUSION_MODEL_ID } from "./fusion.ts";
 import { copilotResponsesWebSocketFetch } from "./websocket.ts";
 
 type CopilotApi = "openai-completions" | "openai-responses";
@@ -35,6 +40,8 @@ type CatalogRoutes = {
 type ContextWindows = Record<string, { full: number; recommended?: number }>;
 
 const EFFORT_LEVELS = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
+
+const PRICED_BY_ROUTED_MODEL = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 
 const id = "github-copilot-compat";
 const name = "GitHub Copilot (Chat Completions / WebSocket)";
@@ -60,6 +67,7 @@ export function createCopilotCompatProvider(): Provider<CopilotApi> {
 	// The levels of the credential last seen. A session resolves its model from the static catalog, which
 	// cannot know them, so each request applies them here.
 	let declared = new Map<string, ReadonlySet<string>>();
+	let allowedWebSocket: ReadonlySet<string> = new Set();
 	const forRequest = <M extends Model<Api>>(model: M): M => {
 		if (!convertedIds.has(catalogId(model.id))) return model;
 		const levels = declared.get(catalogId(model.id));
@@ -89,6 +97,42 @@ export function createCopilotCompatProvider(): Provider<CopilotApi> {
 			maxRetries: 0,
 		};
 	};
+	const route = createFusionRouter();
+	const viaFusion = (
+		model: Model<Api>,
+		context: TranscriptContext,
+		options: SimpleStreamOptions | undefined,
+		stream: ProviderStreams["streamSimple"],
+	) =>
+		lazyStream(
+			model,
+			async () => {
+				const reachable = new Map(
+					plainWebSocketModels(current).flatMap((entry): [string, Model<Api>][] => {
+						const wireId = catalogId(entry.id);
+						return allowedWebSocket.has(wireId) ? [[wireId, { ...entry, baseUrl: model.baseUrl }]] : [];
+					}),
+				);
+				if (!options?.apiKey) throw new Error("Copilot Fusion requires a Copilot token");
+				const lastUser = context.messages.findLast((message) => message.role === "user");
+				const chosen = await route({
+					sessionId: options.sessionId,
+					origin: model.baseUrl,
+					headers: { ...model.headers, ...options.headers, Authorization: `Bearer ${options.apiKey}` },
+					prompt: lastUser ? textOf(lastUser) : "",
+					hasImage: Array.isArray(lastUser?.content) && lastUser.content.some((item) => item.type === "image"),
+					reachable: new Set(reachable.keys()),
+					fetch: options.fetch ?? globalThis.fetch,
+					signal: options.signal,
+				});
+				const target = reachable.get(chosen.modelId);
+				if (!target) throw new Error("Copilot Fusion routed the session to a model this credential no longer allows");
+				const headers = { ...options.headers, "Copilot-Session-Token": chosen.sessionToken };
+				return stream(target, context, webSocketOptions(target, context, { ...options, headers }));
+			},
+			undefined,
+			options?.signal,
+		);
 	let current = exposedModels(catalog, undefined);
 	const provider = createProvider<CopilotApi>({
 		id,
@@ -110,6 +154,7 @@ export function createCopilotCompatProvider(): Provider<CopilotApi> {
 						);
 					}
 					declared = effortLevels(credential);
+					allowedWebSocket = allowed.webSocket;
 					return oauth.toAuth(credential);
 				},
 			},
@@ -119,10 +164,13 @@ export function createCopilotCompatProvider(): Provider<CopilotApi> {
 			if (credential?.type !== "oauth" || credential.expires <= Date.now()) return [];
 			const allowed = allowedRoutes(credential);
 			declared = effortLevels(credential);
+			allowedWebSocket = allowed.webSocket;
+			const hasWebSocket = plainWebSocketModels(models).some((model) => allowed.webSocket.has(catalogId(model.id)));
 			return models.flatMap((model) => {
 				if (hasApi(model, "openai-completions")) {
 					return allowed.chatCompletions.has(catalogId(model.id)) ? [forRequest(model)] : [];
 				}
+				if (model.id === FUSION_MODEL_ID) return hasWebSocket ? [model] : [];
 				return allowed.webSocket.has(catalogId(model.id)) ? [model] : [];
 			});
 		},
@@ -145,9 +193,13 @@ export function createCopilotCompatProvider(): Provider<CopilotApi> {
 			},
 			"openai-responses": {
 				stream: (model, context, options) =>
-					responses.stream(model, context, webSocketOptions(model, context, options)),
+					model.id === FUSION_MODEL_ID
+						? viaFusion(model, context, options, responses.stream)
+						: responses.stream(model, context, webSocketOptions(model, context, options)),
 				streamSimple: (model, context, options) =>
-					responses.streamSimple(model, context, webSocketOptions(model, context, options)),
+					model.id === FUSION_MODEL_ID
+						? viaFusion(model, context, options, responses.streamSimple)
+						: responses.streamSimple(model, context, webSocketOptions(model, context, options)),
 			},
 		},
 	});
@@ -166,14 +218,38 @@ export function createCopilotCompatProvider(): Provider<CopilotApi> {
 // Each catalog model as a Chat Completions entry and, for a Responses model, a `-ws` entry, sized by the
 // credential's windows, or by the price tiers when the credential has none for the model.
 function exposedModels(catalog: readonly Model<Api>[], windows: ContextWindows | undefined): Model<CopilotApi>[] {
-	return catalog.flatMap((model) => {
-		const exposed: Model<CopilotApi>[] = [chatCompletionsModel(model)];
+	const exposed = catalog.flatMap((model) => {
+		const variants: Model<CopilotApi>[] = [chatCompletionsModel(model)];
 		if (hasApi(model, "openai-responses")) {
-			exposed.push({ ...model, id: `${model.id}-ws`, provider: id, name: `${model.name} (WebSocket)` });
+			variants.push({ ...model, id: `${model.id}-ws`, provider: id, name: `${model.name} (WebSocket)` });
 		}
 		const window = windows?.[model.id];
-		return exposed.flatMap((variant) => (window ? sizedByWindow(variant, window) : contextSizes(variant)));
+		return variants.flatMap((variant) => (window ? sizedByWindow(variant, window) : contextSizes(variant)));
 	});
+	const fusion = fusionModel(plainWebSocketModels(exposed));
+	return fusion ? [...exposed, fusion] : exposed;
+}
+
+function plainWebSocketModels(models: readonly Model<Api>[]): Model<Api>[] {
+	return models.filter((model) => hasApi(model, "openai-responses") && model.id.endsWith("-ws"));
+}
+
+function fusionModel(webSocket: readonly Model<Api>[]): Model<"openai-responses"> | undefined {
+	const [first] = webSocket;
+	if (!first) return undefined;
+	return {
+		id: FUSION_MODEL_ID,
+		name: "Copilot Fusion (Standard)",
+		api: "openai-responses",
+		provider: id,
+		baseUrl: first.baseUrl,
+		headers: first.headers,
+		input: [...new Set(webSocket.flatMap((model) => model.input))],
+		reasoning: true,
+		cost: PRICED_BY_ROUTED_MODEL,
+		contextWindow: Math.min(...webSocket.map((model) => model.contextWindow)),
+		maxTokens: Math.min(...webSocket.map((model) => model.maxTokens)),
+	};
 }
 
 // The plain entry holds the recommended size, so Pi compacts early, and `-long` holds the whole prompt budget.
@@ -262,6 +338,11 @@ function markLongCache(payload: Record<string, unknown>): void {
 		const record = asRecord(message);
 		if (record) record.copilot_cache_control = { type: "ephemeral", ttl: "1h" };
 	}
+}
+
+function textOf(message: UserMessage): string {
+	if (typeof message.content === "string") return message.content;
+	return message.content.flatMap((item) => (item.type === "text" ? [item.text] : [])).join("\n");
 }
 
 function withCopilotHeaders<T extends StreamOptions>(context: TranscriptContext, options?: T) {

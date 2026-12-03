@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.0]
+
+### Added
+
+- A `fusion` model for Copilot Fusion at the Standard effort. Copilot picks the model for each session, and the session runs on that model's `-ws` entry with Copilot's session token. See [Copilot Fusion](README.md#copilot-fusion).
+- A WebSocket request that carries a Copilot session token handshakes with `X-GitHub-Api-Version: 2026-09-21`, the version at which Copilot reads the token. Every other request keeps `2025-05-01`.
+
 ## [0.5.0]
 
 ### Changed
