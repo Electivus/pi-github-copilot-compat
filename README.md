@@ -110,6 +110,24 @@ So long retention costs more per write and pays off when a session has pauses ov
 
 Converted Claude models also declare these two lifetimes, which makes them eligible for Pi's cache warming under any retention. Pi's `cacheWarming` setting is `"idle"` by default, so warming is on unless you turn it off. Each warm repeats the last request with a one-token output cap; when measured, that request read the whole prompt from the cache, so it is billed at the cache-read price plus one output token.
 
+## Copilot Fusion
+
+The model `fusion`, listed as **Copilot Fusion (Standard)**, lets Copilot pick the model for a session. On the first request of a session, the extension sends the last user message to Copilot's `/auto` endpoint. Copilot answers with a model and a session token. Every request of the session then runs on that model's `-ws` entry and carries the token. Each reply names the routed model, and Pi moves the thinking level you pick to the nearest level that model supports.
+
+Only the Standard effort is available. Fusion High and Max are not.
+
+The picker lists `fusion` when your credential allows at least one WebSocket model. Its context window is the smallest among the `-ws` models, because the routed model is known only after the first request.
+
+A session keeps its routed model until Pi restarts or the token expires. The token expires after 24 hours, and the next request then routes again.
+
+The routing request sends the first 2,000 characters of the last user message. If that request fails, the turn ends with an error, and the next request routes again.
+
+Copilot can pick a model that this extension cannot reach, such as `mai-code-2-flash` ([#11](https://github.com/Electivus/pi-github-copilot-compat/issues/11)). The turn then ends with an error that names the model Copilot picked, and no request is sent to any model. Pick another model for that turn. The session keeps no routed model, so the next request routes again. Copilot picks `mai-code-2-flash` for many prompts it rates as low complexity, so a session that opens with a short or simple request often ends with this error. In one measurement, with MAI Code 2 Flash disabled in the enterprise model policy, Copilot routed those prompts to `gpt-6-luna` instead, after a few seconds' delay.
+
+The `fusion` entry lists no price of its own. Each reply's cost uses the routed model's list price. Pi's cost figures therefore do not show a Fusion promotion discount.
+
+GitHub does not document the `/auto` endpoint, the session token, or any of this behavior. The behavior in this section was measured in December 2026 and can change.
+
 ## Development
 
 Requires Node.js 24 or newer.
@@ -126,7 +144,8 @@ The tests use fake credentials and replace `fetch` and `WebSocket`; an unexpecte
 | --- | --- |
 | `index.ts` | The provider, the login with catalog discovery, the model filter and the reasoning-effort mapping |
 | `websocket.ts` | A `fetch` that sends a Responses request over a WebSocket and returns the frames as server-sent events |
-| `test.ts`, `websocket.test.ts` | Their tests |
+| `fusion.ts` | The Copilot Fusion routing: the `/auto` call and each session's routed model |
+| `test.ts`, `websocket.test.ts`, `fusion.test.ts` | Their tests |
 
 ## Repository settings
 
