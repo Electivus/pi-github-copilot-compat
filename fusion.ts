@@ -17,24 +17,53 @@ export type RoutingRequest = {
 	signal?: AbortSignal;
 };
 
-type Session = { state: "routing"; route: Promise<Route> } | { state: "ready"; route: Route };
+type Session =
+	| { state: "routing"; route: Promise<Route> }
+	| { state: "ready"; route: Route }
+	| { state: "compacted"; route: Route };
 
-export function createFusionRouter(): (request: RoutingRequest) => Promise<Route> {
+export type FusionRouter = {
+	route(request: RoutingRequest): Promise<Route>;
+	compacted(sessionId: string): void;
+};
+
+export function createFusionRouter(): FusionRouter {
 	const sessions = new Map<string, Session>();
-	return async (request) => {
-		const { sessionId } = request;
-		if (sessionId === undefined) return requestRoute(request);
-		const session = sessions.get(sessionId);
-		if (session?.state === "routing") return session.route;
-		if (session && Date.now() < session.route.expiresAt) return session.route;
-		const route = requestRoute(request);
+	const track = (sessionId: string, route: Promise<Route>, onReject: () => void) => {
 		sessions.set(sessionId, { state: "routing", route });
-		route.then(
-			(ready) => sessions.set(sessionId, { state: "ready", route: ready }),
-			() => sessions.delete(sessionId),
-		);
+		route.then((ready) => sessions.set(sessionId, { state: "ready", route: ready }), onReject);
 		return route;
 	};
+	return {
+		async route(request) {
+			const { sessionId } = request;
+			if (sessionId === undefined) return requestRoute(request);
+			const session = sessions.get(sessionId);
+			if (session?.state === "routing") return session.route;
+			if (!session || Date.now() >= session.route.expiresAt) {
+				return track(sessionId, requestRoute(request), () => sessions.delete(sessionId));
+			}
+			switch (session.state) {
+				case "ready":
+					return session.route;
+				case "compacted":
+					return track(sessionId, routeAgain(session.route, request), () => sessions.set(sessionId, session));
+			}
+		},
+		compacted(sessionId) {
+			const session = sessions.get(sessionId);
+			if (session?.state === "ready") sessions.set(sessionId, { state: "compacted", route: session.route });
+		},
+	};
+}
+
+async function routeAgain(previous: Route, request: RoutingRequest): Promise<Route> {
+	try {
+		return await requestRoute(request);
+	} catch (error) {
+		if (request.signal?.aborted) throw error;
+		return previous;
+	}
 }
 
 async function requestRoute(request: RoutingRequest): Promise<Route> {

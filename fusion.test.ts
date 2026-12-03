@@ -7,7 +7,9 @@ import {
 	type ImageContent,
 	InMemoryCredentialStore,
 	type OAuthCredential,
+	type Provider,
 } from "@earendil-works/pi-ai";
+import { createFusionRouter } from "./fusion.ts";
 import { createCopilotCompatProvider } from "./index.ts";
 
 const catalogHost = "api.business.githubcopilot.test";
@@ -41,15 +43,22 @@ function selection(modelId: string, sessionToken: string, expiresAt = Date.now()
 	});
 }
 
-async function harness(t: TestContext, credential = fakeCredential()) {
-	const provider = createCopilotCompatProvider();
+type CompactableProvider = { provider: Provider; compact(sessionId: string): void };
+
+function viaRouter(): CompactableProvider {
+	const router = createFusionRouter();
+	return { provider: createCopilotCompatProvider(router), compact: (sessionId) => router.compacted(sessionId) };
+}
+
+async function harness(t: TestContext, { credential = fakeCredential(), entry = viaRouter() } = {}) {
+	const { provider, compact } = entry;
 	const credentials = new InMemoryCredentialStore();
 	const models = createModels({ credentials });
 	models.setProvider(provider);
 	await credentials.modify(provider.id, async () => credential);
 
 	const routing: { headers: Headers; body: unknown }[] = [];
-	const answers: (() => Response)[] = [];
+	const answers: (() => Response | Promise<Response>)[] = [];
 	const fetch: typeof globalThis.fetch = async (input, init) => {
 		const request = new Request(input, init);
 		assert.equal(request.method, "POST");
@@ -57,7 +66,12 @@ async function harness(t: TestContext, credential = fakeCredential()) {
 		routing.push({ headers: request.headers, body: await request.json() });
 		const answer = answers.shift();
 		assert.ok(answer, "Unexpected routing call");
-		return answer();
+		const { signal } = request;
+		const aborted = new Promise<never>((_, reject) => {
+			if (signal.aborted) reject(signal.reason);
+			signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+		});
+		return Promise.race([answer(), aborted]);
 	};
 
 	const sockets: { headers: Headers; frames: Frame[] }[] = [];
@@ -102,10 +116,13 @@ async function harness(t: TestContext, credential = fakeCredential()) {
 
 	const fusion = models.getModel(provider.id, "fusion");
 	assert.ok(fusion);
-	const ask = (context: Context, sessionId?: string) =>
-		models.completeSimple(fusion, context, { fetch, sessionId, signal: AbortSignal.timeout(5_000) });
+	const ask = (context: Context, sessionId?: string, signal = AbortSignal.timeout(5_000)) =>
+		models.completeSimple(fusion, context, { fetch, sessionId, signal });
+	const runs = () => sockets.map(({ headers, frames }) => [frames[0]?.model, headers.get("Copilot-Session-Token")]);
 	return {
 		provider,
+		compact,
+		runs,
 		models,
 		fetch,
 		ask,
@@ -231,15 +248,14 @@ test("the second request of a session sends back the first reply's reasoning", a
 });
 
 test("the picker offers fusion only with a WebSocket model, at the smallest WebSocket context window", async (t) => {
-	const { models, provider } = await harness(
-		t,
-		fakeCredential({
+	const { models, provider } = await harness(t, {
+		credential: fakeCredential({
 			contextWindows: {
 				[other]: { full: 922_000, recommended: 272_000 },
 				[routed]: { full: 922_000, recommended: 50_000 },
 			},
 		}),
-	);
+	});
 	await models.refresh({ allowNetwork: false });
 	const fusion = (await models.getAvailable(provider.id)).find(({ id }) => id === "fusion");
 	assert.equal(fusion?.name, "Copilot Fusion (Standard)");
@@ -283,4 +299,165 @@ test("the routing prompt is the last user message's text, capped at 2,000 charac
 		],
 	});
 	assert.deepEqual(routing[1].body, { prompt: "Short", tier: "balance", fusion: true });
+});
+
+const stopped = (reply: AssistantMessage) =>
+	assert.equal(reply.stopReason, "stop", reply.errorMessage ?? "unexpected stop reason");
+
+test("after a compaction the next request routes again with its last user message, and the next reuses it", async (t) => {
+	const { ask, compact, routing, answers, runs } = await harness(t);
+	answers.push(() => selection(other, "first-token"));
+	stopped(await ask(userAsks("Hello"), "session"));
+
+	compact("session");
+	answers.push(() => selection(routed, "second-token"));
+	const reply = await ask(
+		{
+			messages: [
+				{ role: "user", content: "Summary of the earlier work", timestamp: 0 },
+				{ role: "user", content: "Now fix the race in the three services", timestamp: 1 },
+			],
+		},
+		"session",
+	);
+	stopped(reply);
+	assert.equal(reply.model, `${routed}-ws`);
+	stopped(await ask(userAsks("Again"), "session"));
+
+	assert.deepEqual(
+		routing.map(({ body }) => body),
+		[
+			{ prompt: "Hello", tier: "balance", fusion: true },
+			{ prompt: "Now fix the race in the three services", tier: "balance", fusion: true },
+		],
+	);
+	assert.deepEqual(runs(), [
+		[other, "first-token"],
+		[routed, "second-token"],
+		[routed, "second-token"],
+	]);
+});
+
+for (const [description, answer] of [
+	["picks a model the provider cannot reach", () => selection(unreachable, "unusable-token")],
+	["answers with an HTTP error", () => new Response("private fake outage", { status: 503 })],
+	["answers with a malformed body", () => Response.json({ selected_model: { id: routed } })],
+] as const) {
+	test(`after a compaction, routing that ${description} keeps the previous route and does not route again`, async (t) => {
+		const { ask, compact, routing, answers, runs } = await harness(t);
+		answers.push(() => selection(other, "first-token"));
+		stopped(await ask(userAsks("Hello"), "session"));
+
+		compact("session");
+		answers.push(answer);
+		const reply = await ask(userAsks("Harder"), "session");
+		stopped(reply);
+		assert.equal(reply.model, `${other}-ws`);
+		stopped(await ask(userAsks("Again"), "session"));
+
+		assert.equal(routing.length, 2);
+		assert.deepEqual(runs(), [
+			[other, "first-token"],
+			[other, "first-token"],
+			[other, "first-token"],
+		]);
+	});
+}
+
+test("concurrent requests after a compaction share one routing call", async (t) => {
+	const { ask, compact, routing, answers, runs } = await harness(t);
+	answers.push(() => selection(other, "first-token"));
+	stopped(await ask(userAsks("Hello"), "session"));
+
+	compact("session");
+	answers.push(() => selection(routed, "second-token"));
+	const replies = await Promise.all([ask(userAsks("A"), "session"), ask(userAsks("B"), "session")]);
+	replies.forEach(stopped);
+	assert.equal(routing.length, 2);
+	assert.deepEqual(runs().slice(1), [
+		[routed, "second-token"],
+		[routed, "second-token"],
+	]);
+});
+
+test("a compaction of another session or of a session that never routed changes nothing", async (t) => {
+	const { ask, compact, routing, answers, runs, sockets } = await harness(t);
+	answers.push(() => selection(other, "first-token"));
+	stopped(await ask(userAsks("Hello"), "one"));
+	compact("two");
+	stopped(await ask(userAsks("Again"), "one"));
+	assert.equal(routing.length, 1);
+	assert.deepEqual(runs(), [
+		[other, "first-token"],
+		[other, "first-token"],
+	]);
+
+	compact("fresh");
+	answers.push(() => selection(unreachable, "unusable-token"));
+	const failed = await ask(userAsks("Hello"), "fresh");
+	assert.equal(failed.stopReason, "error");
+	assert.match(failed.errorMessage ?? "", /Copilot Fusion picked mai-code-2-flash, which this provider cannot reach/);
+	assert.equal(routing.length, 2);
+	assert.equal(sockets.length, 2);
+});
+
+test("a compaction while the first routing call runs changes nothing", async (t) => {
+	const { ask, compact, routing, answers, runs } = await harness(t);
+	const called = Promise.withResolvers<void>();
+	const answer = Promise.withResolvers<Response>();
+	answers.push(() => {
+		called.resolve();
+		return answer.promise;
+	});
+	const first = ask(userAsks("Hello"), "session");
+	await called.promise;
+	compact("session");
+	answer.resolve(selection(other, "first-token"));
+	stopped(await first);
+	stopped(await ask(userAsks("Again"), "session"));
+
+	assert.equal(routing.length, 1);
+	assert.deepEqual(runs(), [
+		[other, "first-token"],
+		[other, "first-token"],
+	]);
+});
+
+test("a compacted session whose token expired routes as a new session", async (t) => {
+	t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+	const { ask, compact, routing, answers, sockets } = await harness(t);
+	answers.push(() => selection(other, "first-token"));
+	stopped(await ask(userAsks("Hello"), "session"));
+
+	compact("session");
+	t.mock.timers.tick(day);
+	answers.push(() => selection(unreachable, "unusable-token"));
+	const failed = await ask(userAsks("Harder"), "session");
+	assert.equal(failed.stopReason, "error");
+	assert.match(failed.errorMessage ?? "", /Copilot Fusion picked mai-code-2-flash, which this provider cannot reach/);
+	assert.equal(routing.length, 2);
+	assert.equal(sockets.length, 1);
+});
+
+test("a request aborted during the routing call after a compaction ends aborted and the next one routes again", async (t) => {
+	const { ask, compact, routing, answers, runs } = await harness(t);
+	answers.push(() => selection(other, "first-token"));
+	stopped(await ask(userAsks("Hello"), "session"));
+
+	compact("session");
+	const controller = new AbortController();
+	answers.push(() => {
+		controller.abort();
+		return new Promise<never>(() => {});
+	});
+	const aborted = await ask(userAsks("Harder"), "session", controller.signal);
+	assert.equal(aborted.stopReason, "aborted");
+
+	answers.push(() => selection(routed, "second-token"));
+	stopped(await ask(userAsks("Harder"), "session"));
+	assert.equal(routing.length, 3);
+	assert.deepEqual(runs(), [
+		[other, "first-token"],
+		[routed, "second-token"],
+	]);
 });
