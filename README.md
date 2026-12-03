@@ -40,7 +40,7 @@ After every login and every token refresh, the extension reads Copilot's `/model
 - which `reasoning_effort` values each Chat Completions model accepts;
 - each model's context sizes, as [Context size](#context-size) describes.
 
-The model picker lists only the models that catalog confirmed. A model that a policy disables, or that does not support tool calls, is left out. If the catalog cannot be read, the previous lists are dropped and no model is offered until a refresh or a login reads it again.
+The model picker lists only the models that catalog confirmed, and [`fusion`](#copilot-fusion), which Pi lists for any login. A model that a policy disables, or that does not support tool calls, is left out. If the catalog cannot be read, the previous lists are dropped and no model is offered until a refresh or a login reads it again.
 
 That filter applies to the picker. A direct model lookup or a local `models.json` override goes around it, so it is not a security boundary.
 
@@ -112,19 +112,27 @@ Converted Claude models also declare these two lifetimes, which makes them eligi
 
 ## Copilot Fusion
 
-The model `fusion`, listed as **Copilot Fusion (Standard)**, lets Copilot pick the model for a session. On the first request of a session, the extension sends the last user message to Copilot's `/auto` endpoint. Copilot answers with a model and a session token. Every request of the session then runs on that model's `-ws` entry and carries the token. Each reply names the routed model, and Pi moves the thinking level you pick to the nearest level that model supports.
+The model `fusion`, listed as **Copilot Fusion (Standard)**, lets Copilot pick the model for a session. It is a Pi virtual model. Before each request of a session whose selection is `fusion`, Pi asks the extension which model to use. On the first request of a session, the extension sends the last user message to Copilot's `/auto` endpoint. Copilot answers with a model and a session token. Every request of the session then runs on that model's `-ws` entry and carries the token. Each reply names the routed model, and Pi's footer shows it next to the selection, as in `fusion • high → gpt-6-luna-ws • high`.
 
 Only the Standard effort is available. Fusion High and Max are not.
 
-The picker lists `fusion` when your credential allows at least one WebSocket model. Its context window is the smallest among the `-ws` models, because the routed model is known only after the first request.
+`fusion` offers every thinking level. Pi moves the level you pick to the nearest level the routed model supports.
 
-A session keeps its routed model until Pi compacts it, Pi restarts, or the token expires. A compaction replaces the conversation, so most of the prompt cache is lost anyway, and the first request after it routes again with the last user message in that request. When the compaction cut through a turn and kept no message you wrote, which is common in a long agent run, that message is Pi's summary of the conversation. If that routing request fails, or Copilot picks a model this extension cannot reach, the session keeps the model it had and the turn runs on it without an error. The token expires after 24 hours, and the next request then routes again as on a new session, even after a compaction.
+Before the first reply, the picker shows the smallest context window among the `-ws` models of Pi's built-in catalog, because the routed model is not known yet. After the first reply, Pi uses the routed model's context window for context usage and compaction.
 
-The routing request sends the first 2,000 characters of the last user message. Except on the routing after a compaction, a failed routing request ends the turn with an error, and the next request routes again.
+Pi lists `fusion` for any login of this provider, because a virtual model is available whenever its provider has credentials, according to Pi's documentation. When your credential allows no WebSocket model, a request on `fusion` ends with an error that says so.
+
+A session keeps its routed model until Pi compacts it, Pi restarts, the token expires, or you pick another model. A compaction replaces the conversation, so most of the prompt cache is lost anyway, and the session routes again after it, with the last user message in the request that routes. After a manual compaction, and after one Pi makes automatically at the end of a run, before a prompt, or to recover from a context overflow, the next request routes again. When Pi compacts automatically between two requests of an agent run, it has already asked for the next request's model, so that request keeps the session's model and the one after it routes again. When the compaction cut through a turn and kept no message you wrote, which is common in a long agent run, that message is Pi's summary of the conversation. If that routing request fails, or Copilot picks a model this extension cannot reach, the session keeps the model it had and the turn runs on it without an error. The token expires after 24 hours, and the next request then routes again as on a new session, even after a compaction.
+
+A compaction's summary requests run on the session's routed model, with no routing request. If the session has no routed model yet, they run on the model that answered last. Pi sends them with session IDs of their own, so they carry no session token, and Copilot bills them at the model's list price.
+
+When you pick another model by hand, the session's route ends. A `-ws` model you pick in the same session runs without the token and is billed as itself. When you pick `fusion` again, the next request routes again. The extension does not store the route in the session file, so a session that Pi resumes after a restart also routes again.
+
+The routing request sends the first 2,000 characters of the last user message. Except on the routing after a compaction, a failed routing request ends that request with an error, and the next request routes again. Pi retries some errors on its own: when measured with an HTTP 503 answer to `/auto`, simulated, Pi retried the turn and it then succeeded.
 
 Copilot can pick a model that this extension cannot reach, such as `mai-code-2-flash` ([#11](https://github.com/Electivus/pi-github-copilot-compat/issues/11)). Except on the routing after a compaction, the turn then ends with an error that names the model Copilot picked, and no request is sent to any model. Pick another model for that turn. The session keeps no routed model, so the next request routes again. Copilot picks `mai-code-2-flash` for many prompts it rates as low complexity, so a session that opens with a short or simple request often ends with this error. In one measurement, with MAI Code 2 Flash disabled in the enterprise model policy, Copilot routed those prompts to `gpt-6-luna` instead, after a few seconds' delay.
 
-The `fusion` entry lists no price of its own. Each reply's cost uses the routed model's list price. Pi's cost figures therefore do not show a Fusion promotion discount.
+`fusion` lists no price of its own. Each reply's cost uses the routed model's list price, and `/session` lists the cost of each routed model. Pi's cost figures therefore do not show a Fusion promotion discount.
 
 GitHub does not document the `/auto` endpoint, the session token, or any of this behavior. The behavior in this section was measured in December 2026 and can change.
 
@@ -142,9 +150,9 @@ The tests use fake credentials and replace `fetch` and `WebSocket`; an unexpecte
 
 | File | Contents |
 | --- | --- |
-| `index.ts` | The provider, the login with catalog discovery, the model filter and the reasoning-effort mapping |
+| `index.ts` | The provider, the login with catalog discovery, the model filter, the reasoning-effort mapping and the `fusion` virtual model |
 | `websocket.ts` | A `fetch` that sends a Responses request over a WebSocket and returns the frames as server-sent events |
-| `fusion.ts` | The Copilot Fusion routing: the `/auto` call and each session's routed model |
+| `fusion.ts` | The Copilot Fusion routing: the `/auto` call and each session's routed model and token |
 | `test.ts`, `websocket.test.ts`, `fusion.test.ts` | Their tests |
 
 ## Repository settings
