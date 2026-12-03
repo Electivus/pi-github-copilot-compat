@@ -7,13 +7,12 @@ const TIMEOUT_MS = 5_000;
 export type Route = { modelId: string; sessionToken: string; expiresAt: number };
 
 export type RoutingRequest = {
-	sessionId: string | undefined;
+	sessionId: string;
 	origin: string;
 	headers: Record<string, string>;
 	prompt: string;
 	hasImage: boolean;
 	reachable: ReadonlySet<string>;
-	fetch: typeof globalThis.fetch;
 	signal?: AbortSignal;
 };
 
@@ -25,34 +24,52 @@ type Session =
 export type FusionRouter = {
 	route(request: RoutingRequest): Promise<Route>;
 	compacted(sessionId: string): void;
+	liveRoute(sessionId: string): Route | undefined;
+	forget(sessionId: string): void;
 };
 
 export function createFusionRouter(): FusionRouter {
 	const sessions = new Map<string, Session>();
-	const track = (sessionId: string, route: Promise<Route>, onReject: () => void) => {
-		sessions.set(sessionId, { state: "routing", route });
-		route.then((ready) => sessions.set(sessionId, { state: "ready", route: ready }), onReject);
+	const track = (sessionId: string, route: Promise<Route>, onFailure: Session | undefined) => {
+		const routing: Session = { state: "routing", route };
+		sessions.set(sessionId, routing);
+		const settle = (next: Session | undefined) => {
+			if (sessions.get(sessionId) !== routing) return;
+			if (next) sessions.set(sessionId, next);
+			else sessions.delete(sessionId);
+		};
+		route.then(
+			(ready) => settle({ state: "ready", route: ready }),
+			() => settle(onFailure),
+		);
 		return route;
 	};
 	return {
 		async route(request) {
 			const { sessionId } = request;
-			if (sessionId === undefined) return requestRoute(request);
 			const session = sessions.get(sessionId);
 			if (session?.state === "routing") return session.route;
 			if (!session || Date.now() >= session.route.expiresAt) {
-				return track(sessionId, requestRoute(request), () => sessions.delete(sessionId));
+				return track(sessionId, requestRoute(request), undefined);
 			}
 			switch (session.state) {
 				case "ready":
 					return session.route;
 				case "compacted":
-					return track(sessionId, routeAgain(session.route, request), () => sessions.set(sessionId, session));
+					return track(sessionId, routeAgain(session.route, request), session);
 			}
 		},
 		compacted(sessionId) {
 			const session = sessions.get(sessionId);
 			if (session?.state === "ready") sessions.set(sessionId, { state: "compacted", route: session.route });
+		},
+		liveRoute(sessionId) {
+			const session = sessions.get(sessionId);
+			if (!session || session.state === "routing" || Date.now() >= session.route.expiresAt) return undefined;
+			return session.route;
+		},
+		forget(sessionId) {
+			sessions.delete(sessionId);
 		},
 	};
 }
@@ -76,7 +93,7 @@ async function requestRoute(request: RoutingRequest): Promise<Route> {
 	return route;
 }
 
-async function select({ origin, headers, prompt, hasImage, fetch, signal }: RoutingRequest): Promise<Route> {
+async function select({ origin, headers, prompt, hasImage, signal }: RoutingRequest): Promise<Route> {
 	const url = URL.parse("/auto", origin);
 	if (url?.protocol !== "https:") throw new Error("Fusion routing requires an HTTPS origin");
 	const timeout = AbortSignal.timeout(TIMEOUT_MS);

@@ -125,7 +125,6 @@ test("native enterprise OAuth login gates exact advertised endpoints and keeps c
 	const available = await models.getAvailable(provider.id);
 	assert.deepEqual(available.map(({ id, api }) => [id, api]).sort(), [
 		[claude, "openai-completions"],
-		["fusion", "openai-responses"],
 		[gemini, "openai-completions"],
 		[websocketAlias, "openai-responses"],
 		[`${websocketAlias}-long`, "openai-responses"],
@@ -682,7 +681,7 @@ test("Pi lists the recommended context size by default and the whole prompt budg
 	assert.equal(models.getModel(provider.id, `${websocketAlias}-long`)?.contextWindow, 922_000);
 	assert.deepEqual(
 		(await models.getAvailable(provider.id)).map(({ id }) => id).sort(),
-		[noTools, opus, `${opus}-long`, "fusion", websocketAlias, `${websocketAlias}-long`],
+		[noTools, opus, `${opus}-long`, websocketAlias, `${websocketAlias}-long`],
 	);
 
 	const long = models.getModel(provider.id, `${opus}-long`);

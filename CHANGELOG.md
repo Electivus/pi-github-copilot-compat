@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.8.0]
+
+### Changed
+
+- `fusion` is now a Pi virtual model, and the provider no longer lists a `fusion` entry. Pi shows the routed model next to the selection and, after the first reply, uses the routed model's context window. `fusion` offers every thinking level, and Pi moves the level to the nearest one the routed model supports. See [Copilot Fusion](README.md#copilot-fusion).
+- A compaction of a `fusion` session makes no routing request for its summaries. They run on the session's routed model, or on the model that answered last when the session has no routed model, with no session token, at the model's list price. Copilot's pick no longer fails a compaction ([#16](https://github.com/Electivus/pi-github-copilot-compat/issues/16)).
+- Picking another model by hand ends the session's route, so a `-ws` model picked in a `fusion` session runs without the session token.
+- `fusion` is listed for any login of this provider. With a credential that allows no WebSocket model, a request on `fusion` ends with an error that says so.
+
 ## [0.7.0]
 
 ### Changed

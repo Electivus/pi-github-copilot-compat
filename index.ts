@@ -5,15 +5,12 @@
 
 import {
 	type Api,
-	lazyStream,
 	type Model,
 	type OAuthAuth,
 	type OAuthCredential,
 	type OpenAICompletionsOptions,
 	type Provider,
 	type ProviderHeaders,
-	type ProviderStreams,
-	type SimpleStreamOptions,
 	type StreamOptions,
 	type ThinkingLevelMap,
 	type TranscriptContext,
@@ -22,7 +19,7 @@ import {
 import { openAICompletionsApi, openAIResponsesApi } from "@earendil-works/pi-ai/compat";
 import { createProvider, hasApi } from "@earendil-works/pi-ai/models";
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionVirtualModel } from "@earendil-works/pi-coding-agent";
 import { createFusionRouter, FUSION_MODEL_ID, type FusionRouter } from "./fusion.ts";
 import { copilotResponsesWebSocketFetch } from "./websocket.ts";
 
@@ -41,18 +38,28 @@ type ContextWindows = Record<string, { full: number; recommended?: number }>;
 
 const EFFORT_LEVELS = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
 
-const PRICED_BY_ROUTED_MODEL = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+const NO_WEBSOCKET_MODEL =
+	"Copilot Fusion needs a Copilot WebSocket model, and this login allows none. Pick another model.";
 
 const id = "github-copilot-compat";
 const name = "GitHub Copilot (Chat Completions / WebSocket)";
 
+export type CopilotCompatProvider = Provider<CopilotApi> & {
+	reachableWebSocketModels(): ReadonlyMap<string, Model<Api>>;
+};
+
 export default function (pi: ExtensionAPI) {
 	const fusion = createFusionRouter();
-	pi.registerProvider(createCopilotCompatProvider(fusion));
+	const provider = createCopilotCompatProvider(fusion);
+	pi.registerProvider(provider);
+	pi.registerVirtualModel(fusionModel(provider, fusion));
 	pi.on("session_compact", (_event, ctx) => fusion.compacted(ctx.sessionManager.getSessionId()));
+	pi.on("model_select", ({ model }, ctx) => {
+		if (model.provider !== id || model.id !== FUSION_MODEL_ID) fusion.forget(ctx.sessionManager.getSessionId());
+	});
 }
 
-export function createCopilotCompatProvider(fusion: FusionRouter = createFusionRouter()): Provider<CopilotApi> {
+export function createCopilotCompatProvider(fusion: FusionRouter = createFusionRouter()): CopilotCompatProvider {
 	const copilot = builtinProviders().find((provider) => provider.id === "github-copilot");
 	const oauth = copilot?.auth.oauth;
 	if (!copilot || !oauth) throw new Error("Built-in GitHub Copilot OAuth is unavailable");
@@ -90,50 +97,18 @@ export function createCopilotCompatProvider(fusion: FusionRouter = createFusionR
 		if (hasApi(model, "anthropic-messages")) claudeIds.add(model.id);
 		for (const suffix of ["-long", "-ws", "-ws-long"]) catalogIds.set(`${model.id}${suffix}`, model.id);
 	}
+	// A request of a Fusion session carries its token to the routed model, which Copilot then bills as Fusion.
 	const webSocketOptions = <T extends StreamOptions>(model: Model<Api>, context: TranscriptContext, options?: T) => {
 		const wireId = catalogIds.get(model.id);
 		if (!wireId) throw new Error(`Unknown Copilot WebSocket model: ${model.id}`);
+		const route = options?.sessionId === undefined ? undefined : fusion.liveRoute(options.sessionId);
+		const sessionToken: ProviderHeaders = route?.modelId === wireId ? { "Copilot-Session-Token": route.sessionToken } : {};
 		return {
-			...withCopilotHeaders(context, options),
+			...withCopilotHeaders(context, { ...options, headers: { ...options?.headers, ...sessionToken } }),
 			fetch: copilotResponsesWebSocketFetch(model.baseUrl, wireId, options?.websocketConnectTimeoutMs),
 			maxRetries: 0,
 		};
 	};
-	const viaFusion = (
-		model: Model<Api>,
-		context: TranscriptContext,
-		options: SimpleStreamOptions | undefined,
-		stream: ProviderStreams["streamSimple"],
-	) =>
-		lazyStream(
-			model,
-			async () => {
-				const reachable = new Map(
-					plainWebSocketModels(current).flatMap((entry): [string, Model<Api>][] => {
-						const wireId = catalogId(entry.id);
-						return allowedWebSocket.has(wireId) ? [[wireId, { ...entry, baseUrl: model.baseUrl }]] : [];
-					}),
-				);
-				if (!options?.apiKey) throw new Error("Copilot Fusion requires a Copilot token");
-				const lastUser = context.messages.findLast((message) => message.role === "user");
-				const chosen = await fusion.route({
-					sessionId: options.sessionId,
-					origin: model.baseUrl,
-					headers: { ...model.headers, ...options.headers, Authorization: `Bearer ${options.apiKey}` },
-					prompt: lastUser ? textOf(lastUser) : "",
-					hasImage: Array.isArray(lastUser?.content) && lastUser.content.some((item) => item.type === "image"),
-					reachable: new Set(reachable.keys()),
-					fetch: options.fetch ?? globalThis.fetch,
-					signal: options.signal,
-				});
-				const target = reachable.get(chosen.modelId);
-				if (!target) throw new Error("Copilot Fusion routed the session to a model this credential no longer allows");
-				const headers = { ...options.headers, "Copilot-Session-Token": chosen.sessionToken };
-				return stream(target, context, webSocketOptions(target, context, { ...options, headers }));
-			},
-			undefined,
-			options?.signal,
-		);
 	let current = exposedModels(catalog, undefined);
 	const provider = createProvider<CopilotApi>({
 		id,
@@ -166,12 +141,10 @@ export function createCopilotCompatProvider(fusion: FusionRouter = createFusionR
 			const allowed = allowedRoutes(credential);
 			declared = effortLevels(credential);
 			allowedWebSocket = allowed.webSocket;
-			const hasWebSocket = plainWebSocketModels(models).some((model) => allowed.webSocket.has(catalogId(model.id)));
 			return models.flatMap((model) => {
 				if (hasApi(model, "openai-completions")) {
 					return allowed.chatCompletions.has(catalogId(model.id)) ? [forRequest(model)] : [];
 				}
-				if (model.id === FUSION_MODEL_ID) return hasWebSocket ? [model] : [];
 				return allowed.webSocket.has(catalogId(model.id)) ? [model] : [];
 			});
 		},
@@ -194,13 +167,9 @@ export function createCopilotCompatProvider(fusion: FusionRouter = createFusionR
 			},
 			"openai-responses": {
 				stream: (model, context, options) =>
-					model.id === FUSION_MODEL_ID
-						? viaFusion(model, context, options, responses.stream)
-						: responses.stream(model, context, webSocketOptions(model, context, options)),
+					responses.stream(model, context, webSocketOptions(model, context, options)),
 				streamSimple: (model, context, options) =>
-					model.id === FUSION_MODEL_ID
-						? viaFusion(model, context, options, responses.streamSimple)
-						: responses.streamSimple(model, context, webSocketOptions(model, context, options)),
+					responses.streamSimple(model, context, webSocketOptions(model, context, options)),
 			},
 		},
 	});
@@ -213,13 +182,64 @@ export function createCopilotCompatProvider(fusion: FusionRouter = createFusionR
 			const next = exposedModels(catalog, contextWindowsOf(context.credential));
 			await context.publish({ update: () => (current = next) });
 		},
+		reachableWebSocketModels: () =>
+			new Map(
+				plainWebSocketModels(current).flatMap((model): [string, Model<Api>][] => {
+					const wireId = catalogId(model.id);
+					return allowedWebSocket.has(wireId) ? [[wireId, model]] : [];
+				}),
+			),
+	};
+}
+
+// Pi asks `route` for a model before each request of a session whose selection is `fusion`, and sends the request
+// to the model it returns with the session's ID, so the provider finds the session's token.
+function fusionModel(provider: CopilotCompatProvider, fusion: FusionRouter): ExtensionVirtualModel {
+	const webSocket = plainWebSocketModels(provider.getModels());
+	return {
+		provider: id,
+		id: FUSION_MODEL_ID,
+		name: "Copilot Fusion (Standard)",
+		thinkingLevels: ["off", ...EFFORT_LEVELS],
+		contextWindow: Math.min(...webSocket.map((model) => model.contextWindow)),
+		maxTokens: Math.min(...webSocket.map((model) => model.maxTokens)),
+		async route(request, ctx) {
+			const sessionId = ctx.sessionManager.getSessionId();
+			const { thinkingLevel } = request;
+			if (request.reason === "direct") {
+				const live = fusion.liveRoute(sessionId);
+				const model = (live && provider.reachableWebSocketModels().get(live.modelId)) ?? request.previous?.model;
+				if (model) return { model, thinkingLevel };
+			}
+			const [sample] = webSocket;
+			if (!sample) throw new Error(NO_WEBSOCKET_MODEL);
+			// Resolving the credential also records which WebSocket models it allows.
+			const auth = await ctx.modelRegistry.getApiKeyAndHeaders(sample);
+			if (!auth.ok) throw new Error(auth.error);
+			if (!auth.apiKey) throw new Error("Copilot Fusion requires a Copilot token");
+			const reachable = provider.reachableWebSocketModels();
+			if (reachable.size === 0) throw new Error(NO_WEBSOCKET_MODEL);
+			const lastUser = request.messages.findLast((message) => message.role === "user");
+			const chosen = await fusion.route({
+				sessionId,
+				origin: auth.baseUrl ?? sample.baseUrl,
+				headers: { ...auth.headers, Authorization: `Bearer ${auth.apiKey}` },
+				prompt: lastUser ? textOf(lastUser) : "",
+				hasImage: Array.isArray(lastUser?.content) && lastUser.content.some((item) => item.type === "image"),
+				reachable: new Set(reachable.keys()),
+				signal: request.signal,
+			});
+			const model = reachable.get(chosen.modelId);
+			if (!model) throw new Error("Copilot Fusion routed the session to a model this credential no longer allows");
+			return { model, thinkingLevel };
+		},
 	};
 }
 
 // Each catalog model as a Chat Completions entry and, for a Responses model, a `-ws` entry, sized by the
 // credential's windows, or by the price tiers when the credential has none for the model.
 function exposedModels(catalog: readonly Model<Api>[], windows: ContextWindows | undefined): Model<CopilotApi>[] {
-	const exposed = catalog.flatMap((model) => {
+	return catalog.flatMap((model) => {
 		const variants: Model<CopilotApi>[] = [chatCompletionsModel(model)];
 		if (hasApi(model, "openai-responses")) {
 			variants.push({ ...model, id: `${model.id}-ws`, provider: id, name: `${model.name} (WebSocket)` });
@@ -227,30 +247,10 @@ function exposedModels(catalog: readonly Model<Api>[], windows: ContextWindows |
 		const window = windows?.[model.id];
 		return variants.flatMap((variant) => (window ? sizedByWindow(variant, window) : contextSizes(variant)));
 	});
-	const fusion = fusionModel(plainWebSocketModels(exposed));
-	return fusion ? [...exposed, fusion] : exposed;
 }
 
 function plainWebSocketModels(models: readonly Model<Api>[]): Model<Api>[] {
 	return models.filter((model) => hasApi(model, "openai-responses") && model.id.endsWith("-ws"));
-}
-
-function fusionModel(webSocket: readonly Model<Api>[]): Model<"openai-responses"> | undefined {
-	const [first] = webSocket;
-	if (!first) return undefined;
-	return {
-		id: FUSION_MODEL_ID,
-		name: "Copilot Fusion (Standard)",
-		api: "openai-responses",
-		provider: id,
-		baseUrl: first.baseUrl,
-		headers: first.headers,
-		input: [...new Set(webSocket.flatMap((model) => model.input))],
-		reasoning: true,
-		cost: PRICED_BY_ROUTED_MODEL,
-		contextWindow: Math.min(...webSocket.map((model) => model.contextWindow)),
-		maxTokens: Math.min(...webSocket.map((model) => model.maxTokens)),
-	};
 }
 
 // The plain entry holds the recommended size, so Pi compacts early, and `-long` holds the whole prompt budget.
