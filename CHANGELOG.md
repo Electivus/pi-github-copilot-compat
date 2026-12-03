@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.9.0]
+
+### Changed
+
+- `fusion` now reaches a model that Copilot picks and this provider serves on Chat Completions, such as `claude-sonnet-5.5` or `claude-opus-5.5` ([#22](https://github.com/Electivus/pi-github-copilot-compat/issues/22)). The session runs on the model's Chat Completions entry with the session token, and Copilot bills it as Fusion. See [Copilot Fusion](README.md#copilot-fusion).
+- A Chat Completions request that carries a session token sends `X-GitHub-Api-Version: 2026-09-21`, because Copilot rejects the token below `2025-07-16`. Every other Chat Completions request is unchanged and sends no version header.
+- A model that Pi's built-in catalog serves over the Responses API still runs only on its `-ws` entry. `mai-code-2-flash`, which Copilot lists for `/chat/completions` and `/responses` but not `ws:/responses`, stays out of `fusion`, because Copilot answers it on Chat Completions with HTTP 400 ([#11](https://github.com/Electivus/pi-github-copilot-compat/issues/11)).
+- The change needs nothing new in the credential, so it works with a credential saved by 0.8.0 without signing in again.
+- With a credential that allows no model `fusion` can run on, the error no longer says that `fusion` needs a WebSocket model.
+
 ## [0.8.0]
 
 ### Changed

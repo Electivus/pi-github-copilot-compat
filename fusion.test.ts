@@ -12,6 +12,7 @@ import {
 	type OAuthCredential,
 	type Provider,
 } from "@earendil-works/pi-ai";
+import { clampThinkingLevel } from "@earendil-works/pi-ai/models";
 import type {
 	ExtensionAPI,
 	ExtensionContext,
@@ -26,6 +27,8 @@ const other = "gpt-6-luna";
 const routed = "gpt-6.1-sol";
 const unreachable = "mai-code-2-flash";
 const claude = "claude-sonnet-4.6";
+const opus = "claude-opus-5.5";
+const sonnet = "claude-sonnet-5.5";
 const day = 24 * 60 * 60 * 1_000;
 
 type Frame = { model: string; input: { type?: string; encrypted_content?: string }[] };
@@ -37,8 +40,8 @@ function fakeCredential(overrides?: Partial<OAuthCredential>): OAuthCredential {
 		access: token,
 		refresh: "fake-github-token",
 		expires: Date.now() + 7 * day,
-		availableModelIds: [other, routed, unreachable, claude],
-		chatCompletionsModelIds: [claude],
+		availableModelIds: [other, routed, unreachable, claude, opus],
+		chatCompletionsModelIds: [claude, opus, unreachable],
 		webSocketModelIds: [other, routed],
 		...overrides,
 	};
@@ -85,9 +88,18 @@ async function harness(t: TestContext, { credential = fakeCredential() } = {}) {
 
 	const routing: { headers: Headers; body: unknown }[] = [];
 	const answers: (() => Response | Promise<Response>)[] = [];
+	const requests: { model: unknown; headers: Headers; effort?: unknown }[] = [];
 	t.mock.method(globalThis, "fetch", async (input: string | URL | Request, init?: RequestInit) => {
 		const request = new Request(input, init);
 		assert.equal(request.method, "POST");
+		if (request.url === `https://${catalogHost}/chat/completions`) {
+			const body: { model?: unknown; reasoning_effort?: unknown } = await request.json();
+			requests.push({ model: body.model, headers: request.headers, effort: body.reasoning_effort });
+			const chunk = { id: "fake-chunk", choices: [{ index: 0, delta: { content: "ok" }, finish_reason: "stop" }] };
+			return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, {
+				headers: { "Content-Type": "text/event-stream" },
+			});
+		}
 		assert.equal(request.url, `https://${catalogHost}/auto`);
 		routing.push({ headers: request.headers, body: await request.json() });
 		const answer = answers.shift();
@@ -104,16 +116,20 @@ async function harness(t: TestContext, { credential = fakeCredential() } = {}) {
 	let replies = 0;
 	class FixtureSocket extends EventTarget {
 		private readonly frames: Frame[] = [];
+		private readonly headers: Headers;
 
 		constructor(url: string | URL, options: { headers: HeadersInit }) {
 			super();
 			assert.equal(String(url), `wss://${catalogHost}/responses`);
-			sockets.push({ headers: new Headers(options.headers), frames: this.frames });
+			this.headers = new Headers(options.headers);
+			sockets.push({ headers: this.headers, frames: this.frames });
 			queueMicrotask(() => this.dispatchEvent(new Event("open")));
 		}
 
 		send(frame: string) {
-			this.frames.push(JSON.parse(frame));
+			const parsed: Frame = JSON.parse(frame);
+			if (this.frames.length === 0) requests.push({ model: parsed.model, headers: this.headers });
+			this.frames.push(parsed);
 			const n = ++replies;
 			const reasoning = { type: "reasoning", id: `rs_${n}`, summary: [], encrypted_content: `fake-encrypted-${n}` };
 			const answer = {
@@ -195,7 +211,7 @@ async function harness(t: TestContext, { credential = fakeCredential() } = {}) {
 	const compact = (sessionId: string) => emit("session_compact", { type: "session_compact" }, sessionId);
 	const select = (model: Model<Api>, sessionId: string) =>
 		emit("model_select", { type: "model_select", model, previousModel: undefined, source: "set" }, sessionId);
-	const runs = () => sockets.map(({ headers, frames }) => [frames[0]?.model, headers.get("Copilot-Session-Token")]);
+	const runs = () => requests.map(({ model, headers }) => [model, headers.get("Copilot-Session-Token")]);
 	return {
 		provider,
 		fusion,
@@ -211,6 +227,7 @@ async function harness(t: TestContext, { credential = fakeCredential() } = {}) {
 		routing,
 		answers,
 		sockets,
+		requests,
 		runs,
 	};
 }
@@ -364,10 +381,192 @@ for (const [description, answer] of [
 	});
 }
 
-test("a login with no WebSocket model fails the route with an error that says so, with no routing call", async (t) => {
-	const { route, routing } = await harness(t, { credential: fakeCredential({ webSocketModelIds: [] }) });
-	await assert.rejects(route(userAsks("Hello"), "session"), /Copilot Fusion needs a Copilot WebSocket model/);
+test("a login with no model Fusion can reach fails the route with an error that says so, with no routing call", async (t) => {
+	const credential = fakeCredential({ webSocketModelIds: [], chatCompletionsModelIds: [unreachable] });
+	const { route, routing } = await harness(t, { credential });
+	await assert.rejects(route(userAsks("Hello"), "session"), /Copilot Fusion needs a Copilot model this provider can reach/);
 	assert.equal(routing.length, 0);
+});
+
+test("a login with Chat Completions models only routes to one of them", async (t) => {
+	const { ask, routing, answers, runs } = await harness(t, { credential: fakeCredential({ webSocketModelIds: [] }) });
+	answers.push(() => selection(claude, "fake-session-token"));
+	const reply = await ask(userAsks("Hello"), "session");
+	stopped(reply);
+	assert.equal(reply.model, claude);
+	assert.equal(routing.length, 1);
+	assert.deepEqual(runs(), [[claude, "fake-session-token"]]);
+});
+
+const reachability: [row: string, credential: Partial<OAuthCredential>, pick: string, entry: string | undefined][] = [
+	["lists ws:/responses", {}, routed, `${routed}-ws`],
+	["lists ws:/responses and /chat/completions", { chatCompletionsModelIds: [claude, routed] }, routed, `${routed}-ws`],
+	["lists /chat/completions and no /responses", {}, claude, claude],
+	["lists /chat/completions and /responses but no ws:/responses", {}, unreachable, undefined],
+	["lists neither /chat/completions nor ws:/responses", { chatCompletionsModelIds: [claude, unreachable] }, opus, undefined],
+];
+
+for (const [row, overrides, pick, entry] of reachability) {
+	test(`a pick that ${row} runs on ${entry ?? "nothing"}`, async (t) => {
+		const { route, send, routing, answers, runs } = await harness(t, { credential: fakeCredential(overrides) });
+		answers.push(() => selection(pick, "fake-session-token"));
+		if (entry === undefined) {
+			const message = new RegExp(`Copilot Fusion picked ${pick}, which this provider cannot reach`);
+			await assert.rejects(route(userAsks("Hello"), "session"), message);
+			assert.deepEqual(runs(), []);
+			return;
+		}
+		const chosen = await route(userAsks("Hello"), "session");
+		assert.equal(chosen.model.id, entry);
+		stopped(await send(chosen.model.id, userAsks("Hello"), "session"));
+		assert.equal(routing.length, 1);
+		assert.deepEqual(runs(), [[pick, "fake-session-token"]]);
+	});
+}
+
+test("a Chat Completions pick with a -long entry runs on its plain entry", async (t) => {
+	const credential = fakeCredential({ contextWindows: { [claude]: { full: 872_000, recommended: 200_000 } } });
+	const { route, models, answers } = await harness(t, { credential });
+	await models.refresh({ allowNetwork: false });
+	answers.push(() => selection(claude, "fake-session-token"));
+	const chosen = await route(userAsks("Hello"), "session");
+	assert.equal(chosen.model.id, claude);
+	assert.equal(chosen.model.contextWindow, 200_000);
+});
+
+const levelCases: [declared: string[], [level: ModelThinkingLevel, nearest: ModelThinkingLevel][]][] = [
+	[
+		["low", "high"],
+		[
+			["minimal", "low"],
+			["medium", "high"],
+			["max", "high"],
+		],
+	],
+	[
+		["low", "medium", "high", "xhigh", "max"],
+		[
+			["off", "low"],
+			["minimal", "low"],
+			["xhigh", "xhigh"],
+		],
+	],
+	[
+		["low", "medium", "high"],
+		[
+			["off", "low"],
+			["minimal", "low"],
+			["xhigh", "high"],
+		],
+	],
+];
+
+for (const [declared, levels] of levelCases) {
+	test(`a Chat Completions route whose model declares ${declared.join(", ")} returns and sends the nearest declared level`, async (t) => {
+		const credential = fakeCredential({
+			availableModelIds: [other, routed, sonnet],
+			chatCompletionsModelIds: [sonnet],
+			reasoningEffortLevels: { [sonnet]: declared },
+		});
+		const { route, models, catalogModel, answers, requests } = await harness(t, { credential });
+		for (const [level, nearest] of levels) {
+			answers.push(() => selection(sonnet, `token-${level}`));
+			const chosen = await route(userAsks("Hello"), level, { thinkingLevel: level });
+			assert.equal(chosen.model.id, sonnet);
+			assert.equal(chosen.thinkingLevel, nearest);
+			// Pi clamps the returned level against its own catalog entry before it sends the request.
+			const reasoning = clampThinkingLevel(catalogModel(sonnet), chosen.thinkingLevel);
+			const options = { sessionId: level, reasoning: reasoning === "off" ? undefined : reasoning };
+			stopped(await models.completeSimple(catalogModel(sonnet), userAsks("Hello"), options));
+		}
+		assert.deepEqual(
+			requests.map(({ effort }) => effort),
+			levels.map(([, nearest]) => nearest),
+		);
+	});
+}
+
+test("a -ws route leaves Pi's level for the request unchanged", async (t) => {
+	const { route, answers, catalogModel } = await harness(t);
+	const entry = catalogModel(`${routed}-ws`);
+	for (const level of ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const) {
+		answers.push(() => selection(routed, `token-${level}`));
+		const chosen = await route(userAsks("Hello"), level, { thinkingLevel: level });
+		assert.equal(chosen.model.id, `${routed}-ws`);
+		assert.equal(clampThinkingLevel(entry, chosen.thinkingLevel), clampThinkingLevel(entry, level));
+	}
+});
+
+test("a Chat Completions request of a Fusion session carries the token at API version 2026-09-21, and no other request does", async (t) => {
+	const { ask, send, models, catalogModel, answers, requests } = await harness(t);
+	answers.push(() => selection(claude, "fake-session-token"));
+	const reply = await ask(userAsks("Hello"), "session");
+	stopped(reply);
+	assert.equal(reply.model, claude);
+	stopped(await models.complete(catalogModel(claude), userAsks("Hello"), { sessionId: "session" }));
+	stopped(await send(claude, userAsks("Hello"), "plain"));
+	stopped(await send(claude, userAsks("Summarize"), "summary"));
+	stopped(await send(claude, userAsks("Hello")));
+	stopped(await send(opus, userAsks("Hello"), "session"));
+	assert.deepEqual(
+		requests.map(({ model, headers }) => [
+			model,
+			headers.get("Copilot-Session-Token"),
+			headers.get("X-GitHub-Api-Version"),
+		]),
+		[
+			[claude, "fake-session-token", "2026-09-21"],
+			[claude, "fake-session-token", "2026-09-21"],
+			[claude, null, null],
+			[claude, null, null],
+			[claude, null, null],
+			[opus, null, null],
+		],
+	);
+
+	const fusionHeaders = new Set(["copilot-session-token", "x-github-api-version"]);
+	const plain = (headers: Headers) => [...headers].filter(([name]) => !fusionHeaders.has(name));
+	assert.deepEqual(plain(requests[0].headers), [...requests[2].headers]);
+});
+
+test("a direct request with a live Chat Completions route returns its entry and level with no routing call", async (t) => {
+	const credential = fakeCredential({ reasoningEffortLevels: { [claude]: ["low", "high"] } });
+	const { route, ask, send, routing, answers, catalogModel, runs } = await harness(t, { credential });
+	answers.push(() => selection(claude, "fake-session-token"));
+	stopped(await ask(userAsks("Hello"), "session"));
+
+	const summary = userAsks("<conversation>\n[User]: Hello");
+	const previous = catalogModel(`${other}-ws`);
+	const chosen = await route(summary, "session", { reason: "direct", thinkingLevel: "medium", previous });
+	assert.equal(chosen.model.id, claude);
+	assert.equal(chosen.thinkingLevel, "high");
+	stopped(await send(chosen.model.id, summary, "summary"));
+	assert.equal(routing.length, 1);
+	assert.deepEqual(runs(), [
+		[claude, "fake-session-token"],
+		[claude, null],
+	]);
+});
+
+test("after a compaction the session can move between a -ws model and a Chat Completions model, and the token follows", async (t) => {
+	const { ask, send, compact, answers, runs } = await harness(t);
+	answers.push(() => selection(other, "first-token"));
+	stopped(await ask(userAsks("Hello"), "session"));
+	compact("session");
+	answers.push(() => selection(claude, "second-token"));
+	stopped(await ask(userAsks("Harder"), "session"));
+	stopped(await send(`${other}-ws`, userAsks("Hello"), "session"));
+	compact("session");
+	answers.push(() => selection(routed, "third-token"));
+	stopped(await ask(userAsks("Easier"), "session"));
+	stopped(await send(claude, userAsks("Hello"), "session"));
+	assert.deepEqual(runs(), [
+		[other, "first-token"],
+		[claude, "second-token"],
+		[other, null],
+		[routed, "third-token"],
+		[claude, null],
+	]);
 });
 
 test("the second request of a session sends back the first reply's reasoning", async (t) => {
