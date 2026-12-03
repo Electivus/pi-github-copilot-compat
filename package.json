@@ -26,7 +26,7 @@
 	},
 	"scripts": {
 		"check": "tsc -p .",
-		"test": "node --test test.ts websocket.test.ts"
+		"test": "node --test test.ts websocket.test.ts fusion.test.ts"
 	},
 	"peerDependencies": {
 		"@earendil-works/pi-ai": "*",
