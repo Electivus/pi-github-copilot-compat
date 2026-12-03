@@ -9,8 +9,9 @@ import {
 	type OAuthCredential,
 	type Provider,
 } from "@earendil-works/pi-ai";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createFusionRouter } from "./fusion.ts";
-import { createCopilotCompatProvider } from "./index.ts";
+import extension, { createCopilotCompatProvider } from "./index.ts";
 
 const catalogHost = "api.business.githubcopilot.test";
 const token = `tid=fake;proxy-ep=${catalogHost.replace("api.", "proxy.")};`;
@@ -48,6 +49,30 @@ type CompactableProvider = { provider: Provider; compact(sessionId: string): voi
 function viaRouter(): CompactableProvider {
 	const router = createFusionRouter();
 	return { provider: createCopilotCompatProvider(router), compact: (sessionId) => router.compacted(sessionId) };
+}
+
+function viaExtension(): CompactableProvider {
+	type CompactHandler = (event: { type: "session_compact" }, ctx: { sessionManager: { getSessionId(): string } }) => void;
+	let provider: Provider | undefined;
+	const onCompact: CompactHandler[] = [];
+	const pi = {
+		registerProvider(registered: Provider) {
+			provider = registered;
+		},
+		on(event: string, handler: CompactHandler) {
+			if (event === "session_compact") onCompact.push(handler);
+		},
+	};
+	extension(pi as ExtensionAPI);
+	assert.ok(provider);
+	return {
+		provider,
+		compact: (sessionId) => {
+			for (const handler of onCompact) {
+				handler({ type: "session_compact" }, { sessionManager: { getSessionId: () => sessionId } });
+			}
+		},
+	};
 }
 
 async function harness(t: TestContext, { credential = fakeCredential(), entry = viaRouter() } = {}) {
@@ -456,6 +481,21 @@ test("a request aborted during the routing call after a compaction ends aborted 
 	answers.push(() => selection(routed, "second-token"));
 	stopped(await ask(userAsks("Harder"), "session"));
 	assert.equal(routing.length, 3);
+	assert.deepEqual(runs(), [
+		[other, "first-token"],
+		[routed, "second-token"],
+	]);
+});
+
+test("the extension entry routes a session again after Pi compacts it", async (t) => {
+	const { ask, compact, routing, answers, runs } = await harness(t, { entry: viaExtension() });
+	answers.push(() => selection(other, "first-token"));
+	stopped(await ask(userAsks("Hello"), "session"));
+
+	compact("session");
+	answers.push(() => selection(routed, "second-token"));
+	stopped(await ask(userAsks("Harder"), "session"));
+	assert.equal(routing.length, 2);
 	assert.deepEqual(runs(), [
 		[other, "first-token"],
 		[routed, "second-token"],

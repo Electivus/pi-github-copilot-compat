@@ -47,7 +47,9 @@ const id = "github-copilot-compat";
 const name = "GitHub Copilot (Chat Completions / WebSocket)";
 
 export default function (pi: ExtensionAPI) {
-	pi.registerProvider(createCopilotCompatProvider());
+	const fusion = createFusionRouter();
+	pi.registerProvider(createCopilotCompatProvider(fusion));
+	pi.on("session_compact", (_event, ctx) => fusion.compacted(ctx.sessionManager.getSessionId()));
 }
 
 export function createCopilotCompatProvider(fusion: FusionRouter = createFusionRouter()): Provider<CopilotApi> {
