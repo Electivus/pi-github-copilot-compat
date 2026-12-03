@@ -7,13 +7,12 @@ const TIMEOUT_MS = 5_000;
 export type Route = { modelId: string; sessionToken: string; expiresAt: number };
 
 export type RoutingRequest = {
-	sessionId: string | undefined;
+	sessionId: string;
 	origin: string;
 	headers: Record<string, string>;
 	prompt: string;
 	hasImage: boolean;
 	reachable: ReadonlySet<string>;
-	fetch: typeof globalThis.fetch;
 	signal?: AbortSignal;
 };
 
@@ -48,7 +47,6 @@ export function createFusionRouter(): FusionRouter {
 	return {
 		async route(request) {
 			const { sessionId } = request;
-			if (sessionId === undefined) return requestRoute(request);
 			const session = sessions.get(sessionId);
 			if (session?.state === "routing") return session.route;
 			if (!session || Date.now() >= session.route.expiresAt) {
@@ -95,7 +93,7 @@ async function requestRoute(request: RoutingRequest): Promise<Route> {
 	return route;
 }
 
-async function select({ origin, headers, prompt, hasImage, fetch, signal }: RoutingRequest): Promise<Route> {
+async function select({ origin, headers, prompt, hasImage, signal }: RoutingRequest): Promise<Route> {
 	const url = URL.parse("/auto", origin);
 	if (url?.protocol !== "https:") throw new Error("Fusion routing requires an HTTPS origin");
 	const timeout = AbortSignal.timeout(TIMEOUT_MS);
