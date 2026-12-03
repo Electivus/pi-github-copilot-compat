@@ -66,7 +66,8 @@ export function copilotResponsesWebSocketFetch(
 		for (const [name] of request.headers) {
 			if (name.startsWith("sec-websocket-")) headers.delete(name);
 		}
-		headers.set("X-GitHub-Api-Version", "2025-05-01");
+		// Copilot ignores a session token, without an error, on a handshake at the older version.
+		headers.set("X-GitHub-Api-Version", headers.has("Copilot-Session-Token") ? "2026-09-21" : "2025-05-01");
 		headers.set("OpenAI-Intent", "conversation-edits");
 		headers.set("X-Interaction-Type", "conversation-edits");
 		headers.set("X-Request-Id", randomUUID());
