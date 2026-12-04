@@ -706,3 +706,126 @@ test("Pi lists the recommended context size by default and the whole prompt budg
 	assert.equal(models.getModel(provider.id, opus)?.contextWindow, 1_000_000);
 	assert.equal(models.getModel(provider.id, `${opus}-long`), undefined);
 });
+
+test("a refresh stores the catalog's output limits and prices for the models it allows", async (t) => {
+	const oauth = createCopilotCompatProvider().auth.oauth;
+	assert.ok(oauth);
+	const rates = (input_price: number, output_price: number, cache_price: number, cache_write_price: number) => ({
+		input_price,
+		output_price,
+		cache_price,
+		cache_write_price,
+	});
+	const priced = (id: string, billing: unknown) => ({
+		...modelEntry(id, [modelPath]),
+		capabilities: { limits: { max_output_tokens: 64_000 } },
+		billing,
+	});
+	const ids = ["tiered", "flat", "promo", "expired", "free", "no-batch", "partial", "denied"];
+	t.mock.method(globalThis, "fetch", async (input: FetchInput, init?: RequestInit) => {
+		const request = new Request(input, init);
+		if (request.url === "https://api.github.com/copilot_internal/v2/token") return tokenResponse(token);
+		assert.equal(request.url, `https://${catalogHost}/models`);
+		if (request.redirect !== "error") return catalogResponse(...ids.map((id) => modelEntry(id)));
+		const promoPrices = { batch_size: 1_000_000, default: rates(100, 500, 5, 0) };
+		return catalogResponse(
+			{
+				...priced("tiered", {
+					token_prices: {
+						batch_size: 1_000_000,
+						default: { ...rates(10, 50, 1, 12), context_max: 272_000 },
+						long_context: { ...rates(20, 75, 2, 25), context_max: 872_000 },
+					},
+				}),
+				capabilities: { limits: { max_output_tokens: 128_000 } },
+			},
+			priced("flat", {
+				token_prices: {
+					batch_size: 1_000_000,
+					default: { ...rates(400, 2000, 20, 500), context_max: 200_000 },
+					long_context: { ...rates(400, 2000, 20, 500), context_max: 1_000_000 },
+				},
+			}),
+			priced("promo", { token_prices: promoPrices, promo: { discount_percent: 50, ends_at: "2999-01-01T00:00:00Z" } }),
+			priced("expired", { token_prices: promoPrices, promo: { discount_percent: 50, ends_at: "2000-01-01T00:00:00Z" } }),
+			priced("free", { token_prices: { batch_size: 0, default: rates(0, 0, 0, 0) } }),
+			priced("no-batch", { token_prices: { batch_size: 0, default: rates(100, 500, 5, 0) } }),
+			priced("partial", { token_prices: { batch_size: 1_000_000, default: { input_price: 100 } } }),
+			priced("denied", { token_prices: promoPrices }),
+			{ ...priced("denied", { token_prices: promoPrices }), policy: { state: "disabled" } },
+			priced("unavailable", { token_prices: promoPrices }),
+		);
+	});
+	const credential = await oauth.refresh(fakeCredential({ availableModelIds: ids }), AbortSignal.timeout(5_000));
+	assert.deepEqual(credential.maxOutputTokens, {
+		tiered: 128_000,
+		flat: 64_000,
+		promo: 64_000,
+		expired: 64_000,
+		free: 64_000,
+		"no-batch": 64_000,
+		partial: 64_000,
+	});
+	assert.deepEqual(credential.tokenPrices, {
+		tiered: {
+			input: 0.1,
+			output: 0.5,
+			cacheRead: 0.01,
+			cacheWrite: 0.12,
+			tiers: [{ inputTokensAbove: 272_000, input: 0.2, output: 0.75, cacheRead: 0.02, cacheWrite: 0.25 }],
+		},
+		flat: { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 },
+		promo: { input: 0.5, output: 2.5, cacheRead: 0.025, cacheWrite: 0 },
+		expired: { input: 1, output: 5, cacheRead: 0.05, cacheWrite: 0 },
+		free: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	});
+});
+
+test("Pi lists every variant with the credential's output limit and prices", async () => {
+	const { provider, credentials, models } = setup();
+	const luna = "gpt-6-luna";
+	const native = builtinProviders().find((entry) => entry.id === "github-copilot");
+	const builtin = native?.getModels().find(({ id }) => id === luna);
+	assert.ok(builtin);
+	assert.equal(builtin.cost.cacheWrite, 0.125);
+	await credentials.modify(provider.id, async () =>
+		fakeCredential({
+			availableModelIds: [luna],
+			maxOutputTokens: { [luna]: 64_000 },
+			tokenPrices: {
+				[luna]: {
+					input: 0.2,
+					output: 1,
+					cacheRead: 0.03,
+					cacheWrite: 0.12,
+					tiers: [{ inputTokensAbove: 200_000, input: 0.4, output: 1.5, cacheRead: 0.06, cacheWrite: 0.24 }],
+				},
+			},
+		}),
+	);
+	await models.refresh({ allowNetwork: false });
+	const variants = [luna, `${luna}-long`, `${luna}-ws`, `${luna}-ws-long`].map((id) => models.getModel(provider.id, id));
+	assert.deepEqual(
+		variants.map((model) => [model?.contextWindow, model?.maxTokens]),
+		[
+			[200_000, 64_000],
+			[builtin.contextWindow, 64_000],
+			[200_000, 64_000],
+			[builtin.contextWindow, 64_000],
+		],
+	);
+	for (const model of variants) {
+		assert.deepEqual(model?.cost, {
+			input: 0.2,
+			output: 1,
+			cacheRead: 0.03,
+			cacheWrite: 0.125,
+			tiers: [{ inputTokensAbove: 200_000, input: 0.4, output: 1.5, cacheRead: 0.06, cacheWrite: 0.24 }],
+		});
+	}
+
+	await credentials.modify(provider.id, async () => fakeCredential({ availableModelIds: [luna] }));
+	await models.refresh({ allowNetwork: false });
+	assert.equal(models.getModel(provider.id, luna)?.maxTokens, builtin.maxTokens);
+	assert.deepEqual(models.getModel(provider.id, `${luna}-ws-long`)?.cost, builtin.cost);
+});
