@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.10.0]
+
+### Changed
+
+- Each model's output limit and prices now come from Copilot's `/models` catalog for your account, as its context sizes do since 0.5.0 ([#5](https://github.com/Electivus/pi-github-copilot-compat/issues/5)). The extension stores them with the credential at login and at each refresh. Pi computes a reply's cost from them, including the higher price of a long-context tier. See [Output limit and prices](README.md#output-limit-and-prices).
+- A promotion that the catalog lists as running takes its discount off every price, until the first refresh after it ends.
+- Where the catalog drops a fraction of a credit, such as USD 0.125 per million listed as 12 credits, the extension keeps Pi's built-in price.
+- A credential from 0.9.0 keeps Pi's built-in output limits and prices until its next refresh or login.
+
 ## [0.9.0]
 
 ### Changed
