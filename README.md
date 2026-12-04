@@ -33,12 +33,14 @@ The login is Pi's own GitHub Copilot OAuth flow, including its model-policy setu
 
 ## How it works
 
-After every login and every token refresh, the extension reads Copilot's `/models` catalog once and stores four things with the credential:
+After every login and every token refresh, the extension reads Copilot's `/models` catalog once and stores six things with the credential:
 
 - which models advertise `/chat/completions`;
 - which models advertise `ws:/responses`;
 - which `reasoning_effort` values each Chat Completions model accepts;
-- each model's context sizes, as [Context size](#context-size) describes.
+- each model's context sizes, as [Context size](#context-size) describes;
+- each model's output limit, as [Output limit and prices](#output-limit-and-prices) describes;
+- each model's prices, as the same section describes.
 
 The model picker lists only the models that catalog confirmed, and [`fusion`](#copilot-fusion), which Pi lists for any login. A model that a policy disables, or that does not support tool calls, is left out. If the catalog cannot be read, the previous lists are dropped and no model is offered until a refresh or a login reads it again.
 
@@ -91,7 +93,38 @@ VS Code selects the whole window by default when the long context costs the same
 
 Some models also bill a request above the first tier at a higher rate, for the whole request. On Claude Haiku 5.5 that limit is 100,000 tokens and every rate is five times higher. The plain entry keeps Pi under that limit.
 
-A credential from an older version has no catalog sizes. It keeps the earlier rule, which takes the limit from the price tiers in Pi's built-in catalog, until its next refresh or login. A session that was already open keeps its window until Pi starts again.
+A credential from a version before 0.5.0 has no catalog sizes. It keeps the earlier rule, which takes the limit from the price tiers in Pi's built-in catalog, until its next refresh or login. A session that was already open keeps its window until Pi starts again.
+
+### Output limit and prices
+
+Each entry's output limit and prices come from Copilot's catalog for your account, read at login and at each refresh, as the context sizes do:
+
+- The output limit is the model's `capabilities.limits.max_output_tokens`. On an entry whose context window is smaller, the output limit is the context window.
+- The prices come from `billing.token_prices`. Pi computes each reply's cost from them.
+
+The catalog lists each price in whole credits per `batch_size` tokens, and a credit is USD 0.01. The extension converts the prices to USD per million tokens, as Pi lists them. A free model lists a `batch_size` of 0 and every price at 0.
+
+When the catalog's `long_context` tier has other prices than its `default` tier, a request whose input is above the default tier's prompt limit costs the `long_context` prices, for the whole request. On Claude Haiku 5.5 that limit is 100,000 tokens. When the two tiers have the same prices, as on Claude Opus 5.5, the model has one price.
+
+A model can carry a promotion in `billing.promo`, with a `discount_percent` and an `ends_at` date. If the promotion is running at the refresh, the extension takes the discount off every price. It stays applied until the next refresh. MAI Code 2 and MAI Code 2 Flash had a 50% promotion in December 2026, and Pi's built-in prices for them equal the discounted ones. That Copilot bills the discounted price until `ends_at` is inferred from that match, not measured.
+
+The catalog drops the fraction of a credit. On `gpt-6-luna`, the cache write price is 12 credits on the default tier and 25 on the long-context tier, where every other long-context price is twice the default one. Pi's built-in price is USD 0.125 per million, which is 12.5 credits. So when Pi's built-in price rounds down to the catalog's, the extension keeps Pi's price. Every other price is the catalog's. That Pi's price is the exact one is inferred from the doubled tiers, not measured.
+
+The extension does not read the catalog's `cache_write_1h_price`. Pi prices a one-hour cache write at twice the input price, which matches `cache_write_1h_price` on every Claude model in the catalog.
+
+Measured on a Copilot Business account in December 2026, against Pi 1.7.0's built-in catalog:
+
+| Model | Built-in | Catalog |
+| --- | --- | --- |
+| `claude-sonnet-5` output limit | 128,000 | 64,000 |
+| `gemini-3.8-flash` output limit | 64,000 | 65,536 |
+| `gemini-4-carbon` output limit | 65,536 | 64,000 |
+| `gemini-4-argon` and `gemini-4-carbon` input, output, and cache read, USD per million | 2, 10, 0.1 | 4, 20, 0.2 |
+| `mai-code-1.1-flash` cache write, USD per million | 0 | 0.25 |
+
+Pi sends the output limit as a request's `max_tokens` when nothing else sets it. Copilot answered HTTP 200 to two Chat Completions requests on `claude-sonnet-5` with `max_tokens: 128000`, so the built-in limit above the catalog's did not fail a request there.
+
+A credential from 0.9.0 or earlier has no output limits or prices from the catalog. It keeps Pi's built-in values until its next refresh or login. The `fusion` entry's context window and output limit before the first reply still come from Pi's built-in catalog.
 
 ### Prompt cache
 
