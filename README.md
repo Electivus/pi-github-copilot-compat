@@ -2,8 +2,8 @@
 
 A [Pi](https://github.com/earendil-works/pi) extension that registers the provider `github-copilot-compat`. It reaches GitHub Copilot models over two transports that Pi's built-in `github-copilot` provider does not use:
 
-- **Chat Completions**: every model of the Copilot catalog, called on `/chat/completions`.
-- **Responses over WebSocket**: for each model that speaks the Responses API, a second model with the suffix `-ws`. It uses the WebSocket only and never falls back to HTTP.
+- **Chat Completions**: each model that the Copilot catalog lists for `/chat/completions` and not for `/responses`, such as Claude and Gemini.
+- **Responses over WebSocket**: for each model that speaks the Responses API, a model with the suffix `-ws`. It uses the WebSocket only and never falls back to HTTP.
 
 It exists for networks where the built-in provider's transports are blocked or disabled and these two still work.
 
@@ -35,12 +35,22 @@ The login is Pi's own GitHub Copilot OAuth flow, including its model-policy setu
 
 After every login and every token refresh, the extension reads Copilot's `/models` catalog once and stores four things with the credential:
 
-- which models advertise `/chat/completions`;
+- which models advertise `/chat/completions` and not `/responses`;
 - which models advertise `ws:/responses`;
 - which `reasoning_effort` values each Chat Completions model accepts;
 - each model's context sizes, as [Context size](#context-size) describes.
 
 The model picker lists only the models that catalog confirmed, and [`fusion`](#copilot-fusion), which Pi lists for any login. A model that a policy disables, or that does not support tool calls, is left out. If the catalog cannot be read, the previous lists are dropped and no model is offered until a refresh or a login reads it again.
+
+A model that advertises `/responses` has no Chat Completions entry in the picker. The picker offers the model's `-ws` entry when the model also advertises `ws:/responses`, and leaves the model out when it does not. VS Code calls such a model on the Responses API and never on Chat Completions, and Copilot can refuse a Chat Completions request to a model that advertises both. `mai-code-2` and `mai-code-2-flash` advertise `/chat/completions` and `/responses`. Measured on a Copilot Business account on December 4, 2026:
+
+| Request to either model | Answer |
+| --- | --- |
+| `POST /chat/completions` | HTTP 400 `no_available_model_endpoints` |
+| `response.create` over the WebSocket | an `error` frame, then close code 1011 |
+| `POST /responses` over HTTP | HTTP 200 |
+
+This provider does not use `/responses` over HTTP, so it cannot reach those two models ([#11](https://github.com/Electivus/pi-github-copilot-compat/issues/11)). No other model in that account's catalog advertised both `/chat/completions` and `/responses`.
 
 That filter applies to the picker. A direct model lookup or a local `models.json` override goes around it, so it is not a security boundary.
 
@@ -125,7 +135,7 @@ The entry depends on the endpoints Copilot's catalog lists for the routed model:
 | `/chat/completions` and `/responses`, but no `ws:/responses` | nothing: the turn ends with an error |
 | neither | nothing: the turn ends with an error |
 
-The extension reads whether a model lists `/responses` from Pi's built-in Copilot catalog, not from the credential. A model that catalog serves over the Responses API has a `-ws` entry in this provider. A model this provider serves over Responses runs on the WebSocket or not at all, so a model that lists both `ws:/responses` and `/chat/completions` runs on its `-ws` entry. MAI Code 2 Flash lists `/chat/completions` and `/responses`, and Copilot answers it on Chat Completions with HTTP 400 `no_available_model_endpoints`, with or without the session token ([#11](https://github.com/Electivus/pi-github-copilot-compat/issues/11)). The third row keeps such a model out of a session.
+For `fusion`, the extension reads whether a model lists `/responses` from Pi's built-in Copilot catalog, not from the credential. A model that catalog serves over the Responses API has a `-ws` entry in this provider. A model this provider serves over Responses runs on the WebSocket or not at all, so a model that lists both `ws:/responses` and `/chat/completions` runs on its `-ws` entry. MAI Code 2 Flash lists `/chat/completions` and `/responses`, and Copilot answers it on Chat Completions with HTTP 400 `no_available_model_endpoints`, with or without the session token ([#11](https://github.com/Electivus/pi-github-copilot-compat/issues/11)). The third row keeps such a model out of a session.
 
 A Chat Completions request that carries the session token also sends `X-GitHub-Api-Version: 2026-09-21`. Without that header, Copilot answers a request with the token with HTTP 400 `Fusion requires API version 2025-07-16 or later`. Every other Chat Completions request sends no `X-GitHub-Api-Version`, as before.
 
