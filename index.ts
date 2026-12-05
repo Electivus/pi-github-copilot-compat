@@ -6,6 +6,8 @@
 import {
 	type Api,
 	type Model,
+	type ModelCost,
+	type ModelCostRates,
 	type OAuthAuth,
 	type OAuthCredential,
 	type OpenAICompletionsOptions,
@@ -31,7 +33,11 @@ type CatalogRoutes = {
 	// Per model ID, the reasoning_effort values Copilot accepts on Chat Completions.
 	reasoningEffortLevels: Record<string, string[]>;
 	contextWindows: ContextWindows;
+	maxOutputTokens: Record<string, number>;
+	tokenPrices: Record<string, ModelCost>;
 };
+
+type CatalogLimits = Pick<CatalogRoutes, "contextWindows" | "maxOutputTokens" | "tokenPrices">;
 
 // Per Copilot model ID: the full prompt budget, and the size Copilot recommends when that is smaller.
 type ContextWindows = Record<string, { full: number; recommended?: number }>;
@@ -65,6 +71,7 @@ export function createCopilotCompatProvider(fusion: FusionRouter = createFusionR
 	if (!copilot || !oauth) throw new Error("Built-in GitHub Copilot OAuth is unavailable");
 
 	const catalog = copilot.getModels();
+	const builtinCosts = new Map(catalog.map((model) => [model.id, model.cost]));
 	const headers = { ...copilot.headers, ...catalog[0]?.headers };
 	const completions = openAICompletionsApi();
 	const responses = openAIResponsesApi();
@@ -124,7 +131,7 @@ export function createCopilotCompatProvider(fusion: FusionRouter = createFusionR
 			maxRetries: 0,
 		};
 	};
-	let current = exposedModels(catalog, undefined);
+	let current = exposedModels(catalog, catalogLimitsOf(undefined));
 	const provider = createProvider<CopilotApi>({
 		id,
 		name,
@@ -134,9 +141,9 @@ export function createCopilotCompatProvider(fusion: FusionRouter = createFusionR
 				...oauth,
 				name,
 				login: (interaction, options) =>
-					withCatalog(() => oauth.login(interaction, options), oauth, headers, interaction.signal),
+					withCatalog(() => oauth.login(interaction, options), oauth, headers, builtinCosts, interaction.signal),
 				refresh: (credential, signal) =>
-					withCatalog(() => oauth.refresh(credential, signal), oauth, headers, signal),
+					withCatalog(() => oauth.refresh(credential, signal), oauth, headers, builtinCosts, signal),
 				toAuth(credential) {
 					const allowed = allowedRoutes(credential);
 					if (allowed.chatCompletions.size === 0 && allowed.webSocket.size === 0) {
@@ -194,7 +201,7 @@ export function createCopilotCompatProvider(fusion: FusionRouter = createFusionR
 		getModels: () => current,
 		getAllModels: () => current,
 		async refreshModels(context) {
-			const next = exposedModels(catalog, contextWindowsOf(context.credential));
+			const next = exposedModels(catalog, catalogLimitsOf(context.credential));
 			await context.publish({ update: () => (current = next) });
 		},
 		// A model this provider serves over Responses runs on the WebSocket or not at all: `mai-code-2-flash` also
@@ -258,15 +265,18 @@ function fusionModel(provider: CopilotCompatProvider, fusion: FusionRouter): Ext
 	};
 }
 
-// Each catalog model as a Chat Completions entry and, for a Responses model, a `-ws` entry, sized by the
-// credential's windows, or by the price tiers when the credential has none for the model.
-function exposedModels(catalog: readonly Model<Api>[], windows: ContextWindows | undefined): Model<CopilotApi>[] {
-	return catalog.flatMap((model) => {
+function exposedModels(catalog: readonly Model<Api>[], limits: CatalogLimits): Model<CopilotApi>[] {
+	return catalog.flatMap((builtin) => {
+		const model: Model<Api> = {
+			...builtin,
+			maxTokens: limits.maxOutputTokens[builtin.id] ?? builtin.maxTokens,
+			cost: limits.tokenPrices[builtin.id] ?? builtin.cost,
+		};
 		const variants: Model<CopilotApi>[] = [chatCompletionsModel(model)];
 		if (hasApi(model, "openai-responses")) {
 			variants.push({ ...model, id: `${model.id}-ws`, provider: id, name: `${model.name} (WebSocket)` });
 		}
-		const window = windows?.[model.id];
+		const window = limits.contextWindows[model.id];
 		return variants.flatMap((variant) => (window ? sizedByWindow(variant, window) : contextSizes(variant)));
 	});
 }
@@ -376,6 +386,7 @@ async function withCatalog(
 	getCredential: () => Promise<OAuthCredential>,
 	oauth: OAuthAuth,
 	headers: ProviderHeaders,
+	builtinCosts: ReadonlyMap<string, ModelCost>,
 	signal: AbortSignal,
 ): Promise<OAuthCredential> {
 	let credential: OAuthCredential;
@@ -392,6 +403,8 @@ async function withCatalog(
 		webSocketModelIds: [],
 		reasoningEffortLevels: {},
 		contextWindows: {},
+		maxOutputTokens: {},
+		tokenPrices: {},
 	};
 	try {
 		signal.throwIfAborted();
@@ -412,7 +425,7 @@ async function withCatalog(
 					signal: AbortSignal.any([signal, AbortSignal.timeout(5_000)]),
 				});
 				if (response.ok) {
-					routes = readCatalogRoutes(await response.json(), credential.availableModelIds);
+					routes = readCatalogRoutes(await response.json(), credential.availableModelIds, builtinCosts);
 				} else {
 					await response.body?.cancel();
 				}
@@ -435,13 +448,20 @@ function stringList(value: unknown): readonly string[] {
 	return Array.isArray(value) && value.every((item) => typeof item === "string") ? value : [];
 }
 
-function readCatalogRoutes(payload: unknown, availableModelIds: unknown): CatalogRoutes {
+function readCatalogRoutes(
+	payload: unknown,
+	availableModelIds: unknown,
+	builtinCosts: ReadonlyMap<string, ModelCost>,
+): CatalogRoutes {
 	const data = asRecord(payload)?.data;
 	const chatCompletions = new Set<string>();
 	const webSocket = new Set<string>();
 	const efforts = new Map<string, string[]>();
 	const windows = new Map<string, ContextWindows[string]>();
+	const outputs = new Map<string, number>();
+	const prices = new Map<string, ModelCost>();
 	const available = new Set(stringList(availableModelIds));
+	const now = Date.now();
 	for (const raw of Array.isArray(data) ? data : []) {
 		const item = asRecord(raw);
 		if (!item || typeof item.id !== "string") continue;
@@ -453,6 +473,8 @@ function readCatalogRoutes(payload: unknown, availableModelIds: unknown): Catalo
 			webSocket.delete(item.id);
 			efforts.delete(item.id);
 			windows.delete(item.id);
+			outputs.delete(item.id);
+			prices.delete(item.id);
 		} else if (available.has(item.id)) {
 			const endpoints = stringList(item.supported_endpoints);
 			// VS Code never calls a model that lists /responses on Chat Completions. `mai-code-2` and
@@ -465,6 +487,10 @@ function readCatalogRoutes(payload: unknown, availableModelIds: unknown): Catalo
 			if (endpoints.includes("ws:/responses")) webSocket.add(item.id);
 			const window = readContextWindow(item);
 			if (window) windows.set(item.id, window);
+			const output = positive(asRecord(asRecord(item.capabilities)?.limits)?.max_output_tokens);
+			if (output !== undefined) outputs.set(item.id, output);
+			const cost = readTokenPrices(asRecord(item.billing), now, builtinCosts.get(item.id));
+			if (cost) prices.set(item.id, cost);
 		}
 	}
 	return {
@@ -472,11 +498,17 @@ function readCatalogRoutes(payload: unknown, availableModelIds: unknown): Catalo
 		webSocketModelIds: [...webSocket],
 		reasoningEffortLevels: Object.fromEntries(efforts),
 		contextWindows: Object.fromEntries(windows),
+		maxOutputTokens: Object.fromEntries(outputs),
+		tokenPrices: Object.fromEntries(prices),
 	};
 }
 
 function positive(value: unknown): number | undefined {
 	return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
+function nonNegative(value: unknown): number | undefined {
+	return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
 }
 
 // VS Code's rule: the full prompt budget leaves room for the output inside the context window. A model
@@ -499,18 +531,102 @@ function readContextWindow(item: Record<string, unknown>): ContextWindows[string
 	return recommended !== undefined && recommended < full ? { full, recommended } : { full };
 }
 
-function contextWindowsOf(credential: unknown): ContextWindows | undefined {
-	const stored = asRecord(asRecord(credential)?.contextWindows);
-	if (!stored) return undefined;
-	const windows: ContextWindows = {};
-	for (const [modelId, value] of Object.entries(stored)) {
+// Copilot lists whole credits (USD 0.01) per batch_size tokens, before a running promotion's discount, and a
+// batch_size of 0 where every price is 0. The listed number drops the fraction of a credit, so a built-in rate
+// that rounds down to it is the exact one. The long-context tier starts above the default tier's prompt limit.
+function readTokenPrices(
+	billing: Record<string, unknown> | undefined,
+	now: number,
+	builtin: ModelCost | undefined,
+): ModelCost | undefined {
+	const prices = asRecord(billing?.token_prices);
+	const promo = asRecord(billing?.promo);
+	const discount = positive(promo?.discount_percent);
+	const endsAt = promo?.ends_at;
+	const running =
+		discount !== undefined &&
+		discount <= 100 &&
+		(endsAt === undefined || (typeof endsAt === "string" && Date.parse(endsAt) > now));
+	const paid = running ? 100 - discount : 100;
+	const batch = positive(prices?.batch_size);
+	const rate = (value: unknown, exact: number | undefined) => {
+		const price = nonNegative(value);
+		if (price === 0 && batch === undefined) return 0;
+		if (price === undefined || batch === undefined) return undefined;
+		// Compare credits per batch before the discount, as the catalog lists them.
+		if (exact !== undefined && Math.floor((exact * batch) / 10_000 + 1e-9) === price) {
+			return paid === 100 ? exact : (exact * paid) / 100;
+		}
+		return (price * paid * 100) / batch;
+	};
+	const tier = (value: unknown, exact: ModelCostRates | undefined): ModelCostRates | undefined => {
+		const listed = asRecord(value);
+		const input = rate(listed?.input_price, exact?.input);
+		const output = rate(listed?.output_price, exact?.output);
+		const cacheRead = rate(listed?.cache_price, exact?.cacheRead);
+		const cacheWrite = rate(listed?.cache_write_price, exact?.cacheWrite);
+		if (input === undefined || output === undefined || cacheRead === undefined || cacheWrite === undefined) {
+			return undefined;
+		}
+		return { input, output, cacheRead, cacheWrite };
+	};
+	const base = tier(prices?.default, builtin);
+	if (!base || prices?.long_context === undefined) return base;
+	const defaultTier = asRecord(prices.default);
+	const limit = positive(defaultTier?.max_prompt_tokens) ?? positive(defaultTier?.context_max);
+	const long = tier(prices.long_context, builtin?.tiers?.find((item) => item.inputTokensAbove === limit));
+	if (!long) return undefined;
+	const longTier = asRecord(prices.long_context);
+	const same = ["input_price", "output_price", "cache_price", "cache_write_price"].every(
+		(key) => longTier?.[key] === defaultTier?.[key],
+	);
+	return same || limit === undefined ? base : { ...base, tiers: [{ inputTokensAbove: limit, ...long }] };
+}
+
+function catalogLimitsOf(credential: unknown): CatalogLimits {
+	const stored = asRecord(credential);
+	const limits: CatalogLimits = { contextWindows: {}, maxOutputTokens: {}, tokenPrices: {} };
+	for (const [modelId, value] of Object.entries(asRecord(stored?.contextWindows) ?? {})) {
 		const window = asRecord(value);
 		const full = positive(window?.full);
 		if (full === undefined) continue;
 		const recommended = positive(window?.recommended);
-		windows[modelId] = recommended !== undefined && recommended < full ? { full, recommended } : { full };
+		limits.contextWindows[modelId] = recommended !== undefined && recommended < full ? { full, recommended } : { full };
 	}
-	return windows;
+	for (const [modelId, value] of Object.entries(asRecord(stored?.maxOutputTokens) ?? {})) {
+		const tokens = positive(value);
+		if (tokens !== undefined) limits.maxOutputTokens[modelId] = tokens;
+	}
+	for (const [modelId, value] of Object.entries(asRecord(stored?.tokenPrices) ?? {})) {
+		const cost = storedCost(value);
+		if (cost) limits.tokenPrices[modelId] = cost;
+	}
+	return limits;
+}
+
+function storedCost(value: unknown): ModelCost | undefined {
+	const rates = storedRates(value);
+	const stored = asRecord(value)?.tiers;
+	if (!rates || stored === undefined) return rates;
+	if (!Array.isArray(stored)) return undefined;
+	const tiers = stored.flatMap((item) => {
+		const tierRates = storedRates(item);
+		const inputTokensAbove = positive(asRecord(item)?.inputTokensAbove);
+		return tierRates && inputTokensAbove !== undefined ? [{ ...tierRates, inputTokensAbove }] : [];
+	});
+	return tiers.length === stored.length ? { ...rates, tiers } : undefined;
+}
+
+function storedRates(value: unknown): ModelCostRates | undefined {
+	const stored = asRecord(value);
+	const input = nonNegative(stored?.input);
+	const output = nonNegative(stored?.output);
+	const cacheRead = nonNegative(stored?.cacheRead);
+	const cacheWrite = nonNegative(stored?.cacheWrite);
+	if (input === undefined || output === undefined || cacheRead === undefined || cacheWrite === undefined) {
+		return undefined;
+	}
+	return { input, output, cacheRead, cacheWrite };
 }
 
 function effortLevels(credential: OAuthCredential): Map<string, ReadonlySet<string>> {
