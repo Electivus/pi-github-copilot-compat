@@ -120,7 +120,7 @@ A model can carry a promotion in `billing.promo`, with a `discount_percent` and 
 
 The catalog drops the fraction of a credit. On `gpt-6-luna`, the cache write price is 12 credits on the default tier and 25 on the long-context tier, where every other long-context price is twice the default one. Pi's built-in price is USD 0.125 per million, which is 12.5 credits. So when Pi's built-in price, counted in credits per `batch_size` tokens, rounds down to the catalog's number, the extension keeps Pi's price. The comparison uses the listed number before a promotion's discount, and the discount then applies to Pi's price. With a `batch_size` of 2,000,000, USD 0.125 per million is 25 credits, so a listed 23 gives the catalog's USD 0.115. Every other price is the catalog's. The extension makes the comparison at login and at each refresh, against the built-in catalog of the Pi that runs it, and stores the result with the credential. That Pi's price is the exact one is inferred from the doubled tiers, not measured.
 
-The extension does not read the catalog's `cache_write_1h_price`. Pi prices a one-hour cache write at twice the input price, which matches `cache_write_1h_price` on every Claude model in the catalog.
+The extension does not read the catalog's `cache_write_1h_price`, which is twice the input price on every Claude model in the catalog. Pi counts a cache write at that price only when the reply reports which writes last one hour, and its Chat Completions API does not report it. So a write that the extension marks for one hour (see [Prompt cache](#prompt-cache)) shows in Pi's cost at the `cacheWrite` price, 1.25 times the input price on Claude, below what Copilot bills ([#28](https://github.com/Electivus/pi-github-copilot-compat/issues/28)).
 
 Measured on a Copilot Business account in December 2026, against Pi 1.7.0's built-in catalog:
 
@@ -132,7 +132,7 @@ Measured on a Copilot Business account in December 2026, against Pi 1.7.0's buil
 | `gemini-4-argon` and `gemini-4-carbon` input, output, and cache read, USD per million | 2, 10, 0.1 | 4, 20, 0.2 |
 | `mai-code-1.1-flash` cache write, USD per million | 0 | 0.25 |
 
-Pi sends the output limit as a request's `max_tokens` when nothing else sets it. Copilot answered HTTP 200 to two Chat Completions requests on `claude-sonnet-5` with `max_tokens: 128000`, so the built-in limit above the catalog's did not fail a request there.
+When nothing else sets it, Pi sends the output limit as a Chat Completions request's `max_tokens`, and as `max_output_tokens` on the WebSocket. Copilot answered HTTP 200 to two Chat Completions requests on `claude-sonnet-5` with `max_tokens: 128000`, so the built-in limit above the catalog's did not fail a request there.
 
 A credential from 0.9.1 or earlier has no output limits or prices from the catalog. It keeps Pi's built-in values until its next refresh or login. The `fusion` entry's context window and output limit before the first reply still come from Pi's built-in catalog.
 
