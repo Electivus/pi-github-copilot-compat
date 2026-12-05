@@ -810,7 +810,6 @@ test("Pi lists every variant with the credential's output limit and prices", asy
 	const native = builtinProviders().find((entry) => entry.id === "github-copilot");
 	const builtin = native?.getModels().find(({ id }) => id === luna);
 	assert.ok(builtin);
-	assert.equal(builtin.cost.cacheWrite, 0.125);
 	await credentials.modify(provider.id, async () =>
 		fakeCredential({
 			availableModelIds: [luna],
@@ -842,7 +841,7 @@ test("Pi lists every variant with the credential's output limit and prices", asy
 			input: 0.2,
 			output: 1,
 			cacheRead: 0.03,
-			cacheWrite: 0.125,
+			cacheWrite: 0.12,
 			tiers: [{ inputTokensAbove: 200_000, input: 0.4, output: 1.5, cacheRead: 0.06, cacheWrite: 0.24 }],
 		});
 	}
@@ -851,4 +850,78 @@ test("Pi lists every variant with the credential's output limit and prices", asy
 	await models.refresh({ allowNetwork: false });
 	assert.equal(models.getModel(provider.id, luna)?.maxTokens, builtin.maxTokens);
 	assert.deepEqual(models.getModel(provider.id, `${luna}-ws-long`)?.cost, builtin.cost);
+});
+
+test("a built-in price counts only when it rounds down to the catalog's credits per batch, before a discount", async (t) => {
+	const luna = "gpt-6-luna";
+	const native = builtinProviders().find((entry) => entry.id === "github-copilot");
+	const builtin = native?.getModels().find(({ id }) => id === luna);
+	assert.ok(builtin);
+	assert.equal(builtin.cost.cacheWrite, 0.125);
+	const perMillion = (cache_write_price: number) => ({
+		batch_size: 1_000_000,
+		default: { input_price: 10, output_price: 50, cache_price: 1, cache_write_price },
+	});
+	const halfOff = { discount_percent: 50, ends_at: "2999-01-01T00:00:00Z" };
+	const cases = [
+		{
+			name: "12 credits per million: Pi's USD 0.125 is 12.5 credits",
+			billing: { token_prices: perMillion(12) },
+			cost: { input: 0.1, output: 0.5, cacheRead: 0.01, cacheWrite: 0.125 },
+		},
+		{
+			name: "a long-context tier compares with Pi's rate for the same tier",
+			billing: {
+				token_prices: {
+					batch_size: 1_000_000,
+					default: { input_price: 10, output_price: 50, cache_price: 1, cache_write_price: 12, context_max: 272_000 },
+					long_context: { input_price: 20, output_price: 75, cache_price: 2, cache_write_price: 25 },
+				},
+			},
+			cost: {
+				input: 0.1,
+				output: 0.5,
+				cacheRead: 0.01,
+				cacheWrite: 0.125,
+				tiers: [{ inputTokensAbove: 272_000, input: 0.2, output: 0.75, cacheRead: 0.02, cacheWrite: 0.25 }],
+			},
+		},
+		{
+			name: "24 credits per million at half price: Pi's 12.5 credits are not 24, so the catalog's USD 0.12 stands",
+			billing: { token_prices: perMillion(24), promo: halfOff },
+			cost: { input: 0.05, output: 0.25, cacheRead: 0.005, cacheWrite: 0.12 },
+		},
+		{
+			name: "12 credits per million at half price: the discount halves Pi's exact USD 0.125",
+			billing: { token_prices: perMillion(12), promo: halfOff },
+			cost: { input: 0.05, output: 0.25, cacheRead: 0.005, cacheWrite: 0.0625 },
+		},
+		{
+			name: "23 credits per two million: Pi's USD 0.125 is 25 credits per batch, so the catalog's USD 0.115 stands",
+			billing: {
+				token_prices: {
+					batch_size: 2_000_000,
+					default: { input_price: 20, output_price: 100, cache_price: 2, cache_write_price: 23 },
+				},
+			},
+			cost: { input: 0.1, output: 0.5, cacheRead: 0.01, cacheWrite: 0.115 },
+		},
+	];
+	for (const { name, billing, cost } of cases) {
+		await t.test(name, async (t) => {
+			const { provider, credentials, models } = setup();
+			const oauth = provider.auth.oauth;
+			assert.ok(oauth);
+			t.mock.method(globalThis, "fetch", async (input: FetchInput, init?: RequestInit) => {
+				const request = new Request(input, init);
+				if (request.url === "https://api.github.com/copilot_internal/v2/token") return tokenResponse(token);
+				if (request.redirect !== "error") return catalogResponse(modelEntry(luna));
+				return catalogResponse({ ...modelEntry(luna, [modelPath]), billing });
+			});
+			const credential = await oauth.refresh(fakeCredential({ availableModelIds: [luna] }), AbortSignal.timeout(5_000));
+			await credentials.modify(provider.id, async () => credential);
+			await models.refresh({ allowNetwork: false });
+			assert.deepEqual(models.getModel(provider.id, luna)?.cost, cost);
+		});
+	}
 });
