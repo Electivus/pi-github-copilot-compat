@@ -1,5 +1,72 @@
 # Changelog
 
+## [0.9.1]
+
+### Fixed
+
+- The model picker no longer offers `mai-code-2` and `mai-code-2-flash`. Copilot lists both for `/chat/completions` and answers every Chat Completions request to them with HTTP 400 `no model endpoints available given user constraints` ([#11](https://github.com/Electivus/pi-github-copilot-compat/issues/11)). Copilot answers them on `/responses` over HTTP, which this provider does not use.
+- A model that Copilot lists for `/responses` now has no Chat Completions entry in the picker. The picker offers its `-ws` entry when Copilot also lists `ws:/responses`. See [How it works](README.md#how-it-works).
+- The picker changes at the next token refresh or login. Sign in again to apply the change at once.
+
+## [0.9.0]
+
+### Changed
+
+- `fusion` now reaches a model that Copilot picks and this provider serves on Chat Completions, such as `claude-sonnet-5.5` or `claude-opus-5.5` ([#22](https://github.com/Electivus/pi-github-copilot-compat/issues/22)). The session runs on the model's Chat Completions entry with the session token, and Copilot bills it as Fusion. See [Copilot Fusion](README.md#copilot-fusion).
+- A Chat Completions request that carries a session token sends `X-GitHub-Api-Version: 2026-09-21`, because Copilot rejects the token below `2025-07-16`. Every other Chat Completions request is unchanged and sends no version header.
+- A model that Pi's built-in catalog serves over the Responses API still runs only on its `-ws` entry. `mai-code-2-flash`, which Copilot lists for `/chat/completions` and `/responses` but not `ws:/responses`, stays out of `fusion`, because Copilot answers it on Chat Completions with HTTP 400 ([#11](https://github.com/Electivus/pi-github-copilot-compat/issues/11)).
+- The change needs nothing new in the credential, so it works with a credential saved by 0.8.0 without signing in again.
+- With a credential that allows no model `fusion` can run on, the error no longer says that `fusion` needs a WebSocket model.
+
+## [0.8.0]
+
+### Changed
+
+- `fusion` is now a Pi virtual model, and the provider no longer lists a `fusion` entry. Pi shows the routed model next to the selection and, after the first reply, uses the routed model's context window. `fusion` offers every thinking level, and Pi moves the level to the nearest one the routed model supports. See [Copilot Fusion](README.md#copilot-fusion).
+- A compaction of a `fusion` session makes no routing request for its summaries. They run on the session's routed model, or on the model that answered last when the session has no routed model, with no session token, at the model's list price. Copilot's pick no longer fails a compaction ([#16](https://github.com/Electivus/pi-github-copilot-compat/issues/16)).
+- Picking another model by hand ends the session's route, so a `-ws` model picked in a `fusion` session runs without the session token.
+- `fusion` is listed for any login of this provider. With a credential that allows no WebSocket model, a request on `fusion` ends with an error that says so.
+
+## [0.7.0]
+
+### Changed
+
+- A `fusion` session routes again on the first request after Pi compacts it, so a session that opened with an easy message can move to another model as the work changes. If that routing request fails, or Copilot picks a model this extension cannot reach, the session keeps the model it had and the turn runs without an error. See [Copilot Fusion](README.md#copilot-fusion).
+
+## [0.6.0]
+
+### Added
+
+- A `fusion` model for Copilot Fusion at the Standard effort. Copilot picks the model for each session, and the session runs on that model's `-ws` entry with Copilot's session token. See [Copilot Fusion](README.md#copilot-fusion).
+- A WebSocket request that carries a Copilot session token handshakes with `X-GitHub-Api-Version: 2026-09-21`, the version at which Copilot reads the token. Every other request keeps `2025-05-01`.
+
+## [0.5.0]
+
+### Changed
+
+- Requires Pi 1.7.0.
+- Every model now defaults to the context size Copilot's catalog recommends, even when the long context costs the same per token (for example 200,000 tokens on Claude Opus 5.5). The `-long` entry has the whole prompt budget, computed as VS Code computes it. A credential from an older version keeps the price-tier rule until its next refresh or login.
+- The whole window also comes from Copilot's catalog now, not from Pi's built-in catalog. Some windows shrink: Claude Haiku 4.5 from 200,000 to 136,000 tokens, `gpt-5.3-codex` from 1,000,000 to 272,000, and Claude Opus 5.5 `-long` from 1,000,000 to 872,000.
+- With Pi 1.7.0, a converted model sends Copilot's `reasoning_opaque` value back with the reply it came from. Pi 1.6.0 dropped the value.
+- With Pi 1.7.0, a `-ws` model of the GPT-6 family sends the thinking level as `configuration_update` items, so a level change keeps the prompt cache. Checked over the WebSocket on `gpt-6-luna-ws`.
+
+## [0.4.0]
+
+### Changed
+
+- A model with a pricier long-context tier now has the first tier's limit as its context window (for example 272,000 tokens on GPT-6.1 Sol, 100,000 on Claude Haiku 5.5). Pick the new `-long` entry for the whole window.
+
+### Added
+
+- `-long` and `-ws-long` model entries with the whole context window, for models that Copilot bills at a higher rate above the first price tier.
+
+## [0.3.0]
+
+### Added
+
+- One-hour prompt cache for Claude models on Chat Completions when long cache retention is requested (`PI_CACHE_RETENTION=long`).
+- Converted Claude models declare their prompt cache lifetimes, which makes them eligible for Pi's cache warming.
+
 ## [0.2.0]
 
 ### Added

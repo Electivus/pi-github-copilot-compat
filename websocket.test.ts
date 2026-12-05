@@ -126,6 +126,22 @@ test("opens a WebSocket with Copilot headers and reframes Responses messages as 
 	assert.equal(sockets.length, 1);
 });
 
+test("a request with a session token handshakes at the API version that reads it", async (t) => {
+	const { first } = mockTransport(t);
+	const fetch = copilotResponsesWebSocketFetch(base, "wire-model");
+	const pending = fetch(endpoint, {
+		...request,
+		headers: { "X-Initiator": "user", "Copilot-Session-Token": "fake-token" },
+	});
+	const socket = await first;
+	assert.equal(socket.headers.get("copilot-session-token"), "fake-token");
+	assert.equal(socket.headers.get("x-github-api-version"), "2026-09-21");
+	socket.open();
+	const response = await pending;
+	socket.message('{"type":"response.completed"}');
+	await response.text();
+});
+
 for (const type of ["response.incomplete", "response.failed"]) {
 	test(`passes ${type} to Pi as a terminal event`, async (t) => {
 		const { first } = mockTransport(t);
