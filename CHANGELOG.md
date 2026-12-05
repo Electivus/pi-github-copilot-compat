@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.9.1]
+
+### Fixed
+
+- The model picker no longer offers `mai-code-2` and `mai-code-2-flash`. Copilot lists both for `/chat/completions` and answers every Chat Completions request to them with HTTP 400 `no model endpoints available given user constraints` ([#11](https://github.com/Electivus/pi-github-copilot-compat/issues/11)). Copilot answers them on `/responses` over HTTP, which this provider does not use.
+- A model that Copilot lists for `/responses` now has no Chat Completions entry in the picker. The picker offers its `-ws` entry when Copilot also lists `ws:/responses`. See [How it works](README.md#how-it-works).
+- The picker changes at the next token refresh or login. Sign in again to apply the change at once.
+
 ## [0.9.0]
 
 ### Changed
