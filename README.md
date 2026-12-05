@@ -2,8 +2,8 @@
 
 A [Pi](https://github.com/earendil-works/pi) extension that registers the provider `github-copilot-compat`. It reaches GitHub Copilot models over two transports that Pi's built-in `github-copilot` provider does not use:
 
-- **Chat Completions**: every model of the Copilot catalog, called on `/chat/completions`.
-- **Responses over WebSocket**: for each model that speaks the Responses API, a second model with the suffix `-ws`. It uses the WebSocket only and never falls back to HTTP.
+- **Chat Completions**: each model that the Copilot catalog lists for `/chat/completions` and not for `/responses`, such as Claude and Gemini.
+- **Responses over WebSocket**: for each model that speaks the Responses API, a model with the suffix `-ws`. It uses the WebSocket only and never falls back to HTTP.
 
 It exists for networks where the built-in provider's transports are blocked or disabled and these two still work.
 
@@ -11,7 +11,7 @@ This is an independent project. It is not affiliated with, endorsed by, or suppo
 
 ## Install
 
-Requires Pi 1.6.0 or newer.
+Requires Pi 1.7.0 or newer.
 
 ```bash
 pi install git:github.com/Electivus/pi-github-copilot-compat
@@ -33,13 +33,24 @@ The login is Pi's own GitHub Copilot OAuth flow, including its model-policy setu
 
 ## How it works
 
-After every login and every token refresh, the extension reads Copilot's `/models` catalog once and stores three things with the credential:
+After every login and every token refresh, the extension reads Copilot's `/models` catalog once and stores four things with the credential:
 
-- which models advertise `/chat/completions`;
+- which models advertise `/chat/completions` and not `/responses`;
 - which models advertise `ws:/responses`;
-- which `reasoning_effort` values each Chat Completions model accepts.
+- which `reasoning_effort` values each Chat Completions model accepts;
+- each model's context sizes, as [Context size](#context-size) describes.
 
-The model picker lists only the models that catalog confirmed. A model that a policy disables, or that does not support tool calls, is left out. If the catalog cannot be read, the previous lists are dropped and no model is offered until a refresh or a login reads it again.
+The model picker lists only the models that catalog confirmed, and [`fusion`](#copilot-fusion), which Pi lists for any login. A model that a policy disables, or that does not support tool calls, is left out. If the catalog cannot be read, the previous lists are dropped and no model is offered until a refresh or a login reads it again.
+
+A model that advertises `/responses` has no Chat Completions entry in the picker. The picker offers the model's `-ws` entry when the model also advertises `ws:/responses`, and leaves the model out when it does not. VS Code calls such a model on the Responses API and never on Chat Completions, and Copilot can refuse a Chat Completions request to a model that advertises both. `mai-code-2` and `mai-code-2-flash` advertise `/chat/completions` and `/responses`. Measured on a Copilot Business account on December 4, 2026:
+
+| Request to either model | Answer |
+| --- | --- |
+| `POST /chat/completions` | HTTP 400 `no_available_model_endpoints` |
+| `response.create` over the WebSocket | an `error` frame, then close code 1011 |
+| `POST /responses` over HTTP | HTTP 200 |
+
+This provider does not use `/responses` over HTTP, so it cannot reach those two models ([#11](https://github.com/Electivus/pi-github-copilot-compat/issues/11)). No other model in that account's catalog advertised both `/chat/completions` and `/responses`.
 
 That filter applies to the picker. A direct model lookup or a local `models.json` override goes around it, so it is not a security boundary.
 
@@ -59,6 +70,99 @@ A credential created before version 0.2.0 has no levels stored. They appear afte
 
 Copilot does not return the reasoning text for every model, so Pi may show no thinking block even though the model reasoned and the tokens were counted.
 
+Copilot can send a `reasoning_opaque` value with a reply. Later requests send that value back with the reply.
+
+### Thinking level on WebSocket models
+
+A `-ws` model of the GPT-6 family sends the thinking level as `configuration_update` items in the request's input. Its `reasoning.effort` stays the same in every request, because Copilot drops the whole prompt cache when `reasoning.effort` changes. Pi's built-in catalog decides which models work this way. The other `-ws` models send the level in `reasoning.effort`.
+
+Measured over the WebSocket on `gpt-6-luna-ws` in December 2026, one run each:
+
+| Check | Level in `configuration_update` items | Level in `reasoning.effort` |
+| --- | --- | --- |
+| Output tokens for one prompt at `low` | 801 | 1,149 |
+| Output tokens for the same prompt at `xhigh` | 35,599 | 36,686 |
+| Cache read after a change from `high` to `low`, on a 43,000-token prompt | 42,919 tokens | 0 tokens |
+
+### Context size
+
+Every model defaults to the context size that Copilot's own catalog recommends for it, such as 200,000 tokens on Claude Opus 5.5 and 100,000 on Claude Haiku 5.5. The extension reads it from the first price tier's prompt limit in the catalog, at login and at each refresh.
+
+When the catalog recommends a size below the whole window, the extension lists two entries, as VS Code's context size picker does:
+
+- the plain model, whose context window is the recommended size;
+- the same model with the suffix `-long`, whose context window is the whole prompt budget, computed as VS Code computes it. A WebSocket model's long entry ends in `-ws-long`.
+
+A model whose catalog recommends no smaller size has a single entry with the whole prompt budget.
+
+The whole prompt budget leaves room for the reply inside the model's context window, so it is smaller than the window. On Claude Opus 5.5 the window is 1,000,000 tokens and the `-long` entry has 872,000.
+
+VS Code selects the whole window by default when the long context costs the same per token. This extension selects the smaller size anyway. A smaller window makes Pi compact earlier, so each request sends fewer tokens and costs less.
+
+Some models also bill a request above the first tier at a higher rate, for the whole request. On Claude Haiku 5.5 that limit is 100,000 tokens and every rate is five times higher. The plain entry keeps Pi under that limit.
+
+A credential from an older version has no catalog sizes. It keeps the earlier rule, which takes the limit from the price tiers in Pi's built-in catalog, until its next refresh or login. A session that was already open keeps its window until Pi starts again.
+
+### Prompt cache
+
+Copilot caches a Claude prompt by itself for five minutes, on Chat Completions as on the Messages API. A session that pauses longer, for example while subagents work, pays to write the whole context again.
+
+With long cache retention (`PI_CACHE_RETENTION=long`), the extension marks the system prompt and the last message of each Claude request with `copilot_cache_control: { "type": "ephemeral", "ttl": "1h" }`. Copilot then keeps the prefix up to each mark for one hour.
+
+Measured on a Copilot Business account in November 2026:
+
+| Cache write | Price against the input price |
+| --- | --- |
+| Five minutes (default) | 1.25x |
+| One hour | 2x |
+
+So long retention costs more per write and pays off when a session has pauses over five minutes. `ttl` is not documented for Chat Completions; Copilot accepted and billed it when measured, and that can change.
+
+Converted Claude models also declare these two lifetimes, which makes them eligible for Pi's cache warming under any retention. Pi's `cacheWarming` setting is `"idle"` by default, so warming is on unless you turn it off. Each warm repeats the last request with a one-token output cap; when measured, that request read the whole prompt from the cache, so it is billed at the cache-read price plus one output token.
+
+## Copilot Fusion
+
+The model `fusion`, listed as **Copilot Fusion (Standard)**, lets Copilot pick the model for a session. It is a Pi virtual model. Before each request of a session whose selection is `fusion`, Pi asks the extension which model to use. On the first request of a session, the extension sends the last user message to Copilot's `/auto` endpoint. Copilot answers with a model and a session token. Every request of the session then runs on that model's entry in this provider and carries the token. Each reply names the routed model, and Pi's footer shows it next to the selection, as in `fusion • high → gpt-6-luna-ws • high`.
+
+Only the Standard effort is available. Fusion High and Max are not.
+
+The entry depends on the endpoints Copilot's catalog lists for the routed model:
+
+| Copilot lists | The session runs on |
+| --- | --- |
+| `ws:/responses` | the model's `-ws` entry |
+| `/chat/completions` and no `/responses` | the model's Chat Completions entry, such as `claude-sonnet-5.5` |
+| `/chat/completions` and `/responses`, but no `ws:/responses` | nothing: the turn ends with an error |
+| neither | nothing: the turn ends with an error |
+
+For `fusion`, the extension reads whether a model lists `/responses` from Pi's built-in Copilot catalog, not from the credential. A model that catalog serves over the Responses API has a `-ws` entry in this provider. A model this provider serves over Responses runs on the WebSocket or not at all, so a model that lists both `ws:/responses` and `/chat/completions` runs on its `-ws` entry. MAI Code 2 Flash lists `/chat/completions` and `/responses`, and Copilot answers it on Chat Completions with HTTP 400 `no_available_model_endpoints`, with or without the session token ([#11](https://github.com/Electivus/pi-github-copilot-compat/issues/11)). The third row keeps such a model out of a session.
+
+A Chat Completions request that carries the session token also sends `X-GitHub-Api-Version: 2026-09-21`. Without that header, Copilot answers a request with the token with HTTP 400 `Fusion requires API version 2025-07-16 or later`. Every other Chat Completions request sends no `X-GitHub-Api-Version`, as before.
+
+On December 3, 2026, Chat Completions requests on `claude-sonnet-5.5` and `claude-opus-5.5` with the session token cost 70% of the list price, with and without streaming, and the invoice listed them as `Fusion (Standard)`. Copilot picked those Claude models after the GPT models it prefers were disabled in the enterprise model policy. Apart from the first minutes after those models were enabled again, no measurement with every model enabled has returned a Claude pick. Gemini models list only `/chat/completions`, so a Gemini pick runs on Chat Completions too, but no measurement has returned a Gemini pick, and its billing is not measured.
+
+Measured the same day through Pi, with thinking at `high` and tools on: a `fusion` session routed to `claude-sonnet-5.5` completed a tool call and its follow-up request at the Fusion price, and its compaction summary ran on the same model at the list price. A session that a compaction moved from `gpt-5.6-luna-ws` to `claude-sonnet-5.5` continued, with the earlier model's tool call in the request. So did a session that moved from `claude-sonnet-5.5` to `gpt-5.6-luna-ws` when `fusion` was picked again after a model picked by hand.
+
+`fusion` offers every thinking level. The level you pick moves to the next higher level the routed model supports, or to its highest level when none is higher. On a model converted to Chat Completions, such as Claude, the supported levels are the ones Copilot declares for it, as in [Reasoning effort](#reasoning-effort). So when Copilot declares `low` through `max`, `off` and `minimal` become `low`.
+
+Before the first reply, the picker shows the smallest context window among the `-ws` models of Pi's built-in catalog, because the routed model is not known yet. After the first reply, Pi uses the routed model's context window for context usage and compaction.
+
+Pi lists `fusion` for any login of this provider, because a virtual model is available whenever its provider has credentials, according to Pi's documentation. When your credential allows no model that `fusion` can run on, a request on `fusion` ends with an error that says so.
+
+A session keeps its routed model until Pi compacts it, Pi restarts, the token expires, or you pick another model. A compaction replaces the conversation, so most of the prompt cache is lost anyway, and the session routes again after it, with the last user message in the request that routes. After a manual compaction, and after one Pi makes automatically at the end of a run, before a prompt, or to recover from a context overflow, the next request routes again. When Pi compacts automatically between two requests of an agent run, it has already asked for the next request's model, so that request keeps the session's model and the one after it routes again. When the compaction cut through a turn and kept no message you wrote, which is common in a long agent run, that message is Pi's summary of the conversation. If that routing request fails, or Copilot picks a model this extension cannot reach, the session keeps the model it had and the turn runs on it without an error. The token expires after 24 hours, and the next request then routes again as on a new session, even after a compaction.
+
+A compaction's summary requests run on the session's routed model, with no routing request. If the session has no routed model yet, they run on the model that answered last. Pi sends them with session IDs of their own, so they carry no session token, and Copilot bills them at the model's list price.
+
+When you pick another model by hand, the session's route ends. A model you pick in the same session runs without the token and is billed as itself. When you pick `fusion` again, the next request routes again. The extension does not store the route in the session file, so a session that Pi resumes after a restart also routes again.
+
+The routing request sends the first 2,000 characters of the last user message. Except on the routing after a compaction, a failed routing request ends that request with an error, and the next request routes again. Pi retries some errors on its own: when measured with an HTTP 503 answer to `/auto`, simulated, Pi retried the turn and it then succeeded.
+
+Copilot can pick a model that this extension cannot reach, such as `mai-code-2-flash` ([#11](https://github.com/Electivus/pi-github-copilot-compat/issues/11)). Except on the routing after a compaction, the turn then ends with an error that names the model Copilot picked, and no request is sent to any model. Pick another model for that turn. The session keeps no routed model, so the next request routes again. Copilot picks `mai-code-2-flash` for many prompts it rates as low complexity, so a session that opens with a short or simple request often ends with this error. In one measurement, with MAI Code 2 Flash disabled in the enterprise model policy, Copilot routed those prompts to `gpt-6-luna` instead, after a few seconds' delay.
+
+`fusion` lists no price of its own. Each reply's cost uses the routed model's list price, and `/session` lists the cost of each routed model. Pi's cost figures therefore do not show a Fusion promotion discount.
+
+GitHub does not document the `/auto` endpoint, the session token, or any of this behavior. The behavior in this section was measured in December 2026 and can change.
+
 ## Development
 
 Requires Node.js 24 or newer.
@@ -73,9 +177,10 @@ The tests use fake credentials and replace `fetch` and `WebSocket`; an unexpecte
 
 | File | Contents |
 | --- | --- |
-| `index.ts` | The provider, the login with catalog discovery, the model filter and the reasoning-effort mapping |
+| `index.ts` | The provider, the login with catalog discovery, the model filter, the reasoning-effort mapping and the `fusion` virtual model |
 | `websocket.ts` | A `fetch` that sends a Responses request over a WebSocket and returns the frames as server-sent events |
-| `test.ts`, `websocket.test.ts` | Their tests |
+| `fusion.ts` | The Copilot Fusion routing: the `/auto` call and each session's routed model and token |
+| `test.ts`, `websocket.test.ts`, `fusion.test.ts` | Their tests |
 
 ## Repository settings
 
