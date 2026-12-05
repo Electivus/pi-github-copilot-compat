@@ -7,7 +7,15 @@
 - Each model's output limit and prices now come from Copilot's `/models` catalog for your account, as its context sizes do since 0.5.0 ([#5](https://github.com/Electivus/pi-github-copilot-compat/issues/5)). The extension stores them with the credential at login and at each refresh. Pi computes a reply's cost from them, including the higher price of a long-context tier. See [Output limit and prices](README.md#output-limit-and-prices).
 - A promotion that the catalog lists as running takes its discount off every price, until the first refresh after it ends.
 - Where the catalog drops a fraction of a credit, such as USD 0.125 per million listed as 12 credits, the extension keeps Pi's built-in price.
-- A credential from 0.9.0 keeps Pi's built-in output limits and prices until its next refresh or login.
+- A credential from 0.9.1 or earlier keeps Pi's built-in output limits and prices until its next refresh or login.
+
+## [0.9.1]
+
+### Fixed
+
+- The model picker no longer offers `mai-code-2` and `mai-code-2-flash`. Copilot lists both for `/chat/completions` and answers every Chat Completions request to them with HTTP 400 `no model endpoints available given user constraints` ([#11](https://github.com/Electivus/pi-github-copilot-compat/issues/11)). Copilot answers them on `/responses` over HTTP, which this provider does not use.
+- A model that Copilot lists for `/responses` now has no Chat Completions entry in the picker. The picker offers its `-ws` entry when Copilot also lists `ws:/responses`. See [How it works](README.md#how-it-works).
+- The picker changes at the next token refresh or login. Sign in again to apply the change at once.
 
 ## [0.9.0]
 

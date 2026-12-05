@@ -20,6 +20,7 @@ const noTools = "claude-haiku-4.5";
 const nearMatch = "claude-fable-5";
 const unlisted = "gemini-4-argon";
 const noAdvertisement = "gemini-4-carbon";
+const chatAndResponses = "mai-code-2-flash";
 const catalogHost = "api.business.githubcopilot.test";
 const token = `tid=fake;proxy-ep=${catalogHost.replace("api.", "proxy.")};`;
 const modelPath = "/chat/completions";
@@ -241,6 +242,28 @@ test("missing or malformed catalog metadata cannot grant access", async () => {
 		assert.deepEqual(await models.getAvailable(provider.id), []);
 		await assert.rejects(models.getAuth(provider.id), { code: "oauth" });
 	}
+});
+
+test("a model that Copilot lists for /responses has no Chat Completions entry", async (t) => {
+	const { provider, credentials, models } = setup();
+	const listed = [gemini, chatAndResponses, websocketOnly];
+	t.mock.method(globalThis, "fetch", async (input: FetchInput, init?: RequestInit) => {
+		const request = new Request(input, init);
+		if (request.url === "https://api.github.com/copilot_internal/v2/token") return tokenResponse(token);
+		assert.equal(request.url, `https://${catalogHost}/models`);
+		if (request.redirect !== "error") return catalogResponse(...listed.map((id) => modelEntry(id)));
+		return catalogResponse(
+			modelEntry(gemini, [modelPath]),
+			modelEntry(chatAndResponses, [modelPath, "/responses"]),
+			modelEntry(websocketOnly, [modelPath, "/responses", "ws:/responses"]),
+		);
+	});
+	await credentials.modify(provider.id, async () => fakeCredential({ expires: 0 }));
+	await models.getAuth(provider.id);
+	assert.deepEqual(
+		(await models.getAvailable(provider.id)).map(({ id }) => id).sort(),
+		[gemini, websocketAlias, `${websocketAlias}-long`],
+	);
 });
 
 test("sends Claude to Chat Completions with Copilot headers and does not fall back after 403", async () => {

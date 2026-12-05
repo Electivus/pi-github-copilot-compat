@@ -490,7 +490,9 @@ function readCatalogRoutes(payload: unknown, availableModelIds: unknown): Catalo
 			prices.delete(item.id);
 		} else if (available.has(item.id)) {
 			const endpoints = stringList(item.supported_endpoints);
-			if (endpoints.includes("/chat/completions")) {
+			// VS Code never calls a model that lists /responses on Chat Completions. `mai-code-2` and
+			// `mai-code-2-flash` list both, and Copilot answers a Chat Completions request to either with a 400.
+			if (endpoints.includes("/chat/completions") && !endpoints.includes("/responses")) {
 				chatCompletions.add(item.id);
 				const levels = stringList(supports?.reasoning_effort);
 				if (levels.length > 0) efforts.set(item.id, [...levels]);
