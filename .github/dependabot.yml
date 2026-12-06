@@ -10,3 +10,8 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    # Pi releases its packages together, and a lockfile with two copies of pi-ai fails `npm run check`.
+    groups:
+      pi:
+        patterns:
+          - "@earendil-works/*"
