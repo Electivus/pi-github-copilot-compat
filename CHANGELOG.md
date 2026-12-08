@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.10.2]
+
+### Fixed
+
+- Pi's cost counts a one-hour cache write on Chat Completions at twice the input price when Copilot lists it as a `cache_write_1h` row of `copilot_usage.token_details` ([#28](https://github.com/Electivus/pi-github-copilot-compat/issues/28)). Until now Pi counted it as input, or at the five-minute price when `usage` named it as a write. The extension moves those tokens from the input count to the cache writes, without counting again the ones `usage` already names, and computes the cost again. See [Output limit and prices](README.md#output-limit-and-prices).
+- A reply without that row keeps Pi's figures. A five-minute write that only `copilot_usage` names still counts as input. Checked offline against Pi 1.8.0 with made-up replies, not on a live account.
+
 ## [0.10.1]
 
 ### Fixed

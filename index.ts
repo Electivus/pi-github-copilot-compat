@@ -5,6 +5,7 @@
 
 import {
 	type Api,
+	type AssistantMessageEventStream,
 	type Credential,
 	type Model,
 	type ModelCost,
@@ -17,9 +18,10 @@ import {
 	type StreamOptions,
 	type ThinkingLevelMap,
 	type TranscriptContext,
+	type Usage,
 	type UserMessage,
 } from "@earendil-works/pi-ai";
-import { openAICompletionsApi, openAIResponsesApi } from "@earendil-works/pi-ai/compat";
+import { calculateCost, lazyStream, openAICompletionsApi, openAIResponsesApi } from "@earendil-works/pi-ai/compat";
 import { clampThinkingLevel, createProvider, hasApi } from "@earendil-works/pi-ai/models";
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
 import type { ExtensionAPI, ExtensionVirtualModel } from "@earendil-works/pi-coding-agent";
@@ -219,14 +221,15 @@ export function createCopilotCompatProvider(fusion: FusionRouter = createFusionR
 					// The provider map types this entry for any API, but it only ever receives Chat Completions options.
 					const sent: OpenAICompletionsOptions = completionsOptions(model, context, options);
 					sent.reasoningEffort = acceptedLevel(request, sent.reasoningEffort);
-					return completions.stream(request, context, sent);
+					return withOneHourCacheWrites(request, sent, (counted) => completions.stream(request, context, counted));
 				},
 				streamSimple: (model, context, options) => {
 					const request = forRequest(model);
-					return completions.streamSimple(request, context, {
+					const sent = {
 						...completionsOptions(model, context, options),
 						reasoning: acceptedLevel(request, options?.reasoning),
-					});
+					};
+					return withOneHourCacheWrites(request, sent, (counted) => completions.streamSimple(request, context, counted));
 				},
 			},
 			"openai-responses": {
@@ -415,6 +418,59 @@ function markLongCache(payload: Record<string, unknown>): void {
 		const record = asRecord(message);
 		if (record) record.copilot_cache_control = { type: "ephemeral", ttl: "1h" };
 	}
+}
+
+// Copilot lists a reply's billed tokens by kind in `copilot_usage.token_details`, next to `usage`. Pi's Chat
+// Completions adapter reads only `usage`, which never says that a cache write lasts one hour, so Pi priced that write
+// as input, or as a five-minute write when `usage` names it.
+function withOneHourCacheWrites<T extends StreamOptions>(
+	model: Model<Api>,
+	options: T,
+	start: (options: T) => AssistantMessageEventStream,
+): AssistantMessageEventStream {
+	let oneHour: number | undefined;
+	const observe = options.onProviderStreamEvent;
+	const source = start({
+		...options,
+		onProviderStreamEvent: (data, eventModel) => {
+			const chunk = asRecord(data);
+			// Pi takes the usage of the last chunk that has one, so the count is the one listed with it.
+			if (chunk?.usage) oneHour = oneHourCacheWrites(chunk.copilot_usage);
+			return observe?.(data, eventModel);
+		},
+	});
+	async function* counted() {
+		for await (const event of source) {
+			if (oneHour !== undefined && event.type === "done") countOneHourWrites(model, event.message.usage, oneHour);
+			yield event;
+		}
+	}
+	return lazyStream(model, async () => counted(), undefined, options.signal);
+}
+
+function oneHourCacheWrites(copilotUsage: unknown): number | undefined {
+	const details = asRecord(copilotUsage)?.token_details;
+	if (!Array.isArray(details)) return undefined;
+	let total: number | undefined;
+	for (const detail of details) {
+		const row = asRecord(detail);
+		if (row?.token_type !== "cache_write_1h") continue;
+		const count = row.token_count;
+		if (typeof count !== "number" || !Number.isSafeInteger(count) || count < 0) return undefined;
+		total = (total ?? 0) + count;
+	}
+	return total;
+}
+
+// `prompt_tokens` includes every cache write, and Pi counts as input the part that `usage` does not name as a write.
+// The one-hour writes come out of that part. A count that does not fit in it leaves Pi's figures as they were.
+function countOneHourWrites(model: Model<Api>, usage: Usage, oneHour: number): void {
+	const unnamed = Math.max(0, oneHour - usage.cacheWrite);
+	if (unnamed > usage.input) return;
+	usage.input -= unnamed;
+	usage.cacheWrite += unnamed;
+	usage.cacheWrite1h = oneHour;
+	calculateCost(model, usage);
 }
 
 function textOf(message: UserMessage): string {
