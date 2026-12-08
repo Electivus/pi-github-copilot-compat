@@ -982,28 +982,35 @@ test("before the first reply, fusion has the smallest catalog limits of the -ws 
 	assert.equal(session.model?.id, "fusion");
 	assert.equal(session.routedModel, undefined);
 	assert.deepEqual(limits(), [150_000, 64_000]);
-	const registered = registrations();
+	// One registration at load, with Pi's built-in limits, and one for the catalog's.
+	assert.equal(registrations(), 2);
 	for (let i = 0; i < 3; i++) await refresh();
 	assert.deepEqual(limits(), [150_000, 64_000]);
-	assert.equal(registrations(), registered);
+	assert.equal(registrations(), 2);
 });
 
-test("a refresh that reads a new catalog updates the selected fusion once, and the next refresh registers nothing", async (t) => {
+test("each refresh that reads a new catalog updates the selected fusion once, and the next refresh registers nothing", async (t) => {
 	const { limits, registrations, storeCredential, refresh } = await fusionSession(t, fakeCredential(catalogSizes));
-	const registered = registrations();
-	await storeCredential(
-		fakeCredential({
-			webSocketModelIds: [routed],
-			contextWindows: { [routed]: { full: 300_000 } },
-			maxOutputTokens: { [routed]: 100_000 },
-		}),
-	);
-	await refresh();
-	assert.deepEqual(limits(), [300_000, 100_000]);
-	assert.equal(registrations(), registered + 1);
-	for (let i = 0; i < 3; i++) await refresh();
-	assert.deepEqual(limits(), [300_000, 100_000]);
-	assert.equal(registrations(), registered + 1);
+	let registered = registrations();
+	// The second catalog changes only the output limit.
+	for (const [maxOutput, expected] of [
+		[100_000, [300_000, 100_000]],
+		[90_000, [300_000, 90_000]],
+	] as const) {
+		await storeCredential(
+			fakeCredential({
+				webSocketModelIds: [routed],
+				contextWindows: { [routed]: { full: 300_000 } },
+				maxOutputTokens: { [routed]: maxOutput },
+			}),
+		);
+		await refresh();
+		assert.deepEqual(limits(), expected);
+		assert.equal(registrations(), ++registered);
+		for (let i = 0; i < 3; i++) await refresh();
+		assert.deepEqual(limits(), expected);
+		assert.equal(registrations(), registered);
+	}
 });
 
 test("with a login whose catalog could not be read, fusion keeps the smallest built-in limits of the plain -ws entries", async (t) => {
