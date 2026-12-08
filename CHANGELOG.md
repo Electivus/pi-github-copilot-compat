@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.10.1]
+
+### Fixed
+
+- Before the first reply of a session, `fusion` now has the smallest context window and output limit among the `-ws` entries it can route to, sized by Copilot's `/models` catalog for your account ([#24](https://github.com/Electivus/pi-github-copilot-compat/issues/24)). Until now both came from Pi's built-in catalog, over every `-ws` entry. See [Copilot Fusion](README.md#copilot-fusion).
+- A refresh that changes the values updates `fusion`, also in a session that already has it selected, and registers it again only then. A credential whose catalog could not be read keeps Pi's built-in values. Checked offline against Pi 1.8.0 with a made-up catalog, not on a live account.
+
 ## [0.10.0]
 
 ### Changed

@@ -5,6 +5,7 @@
 
 import {
 	type Api,
+	type Credential,
 	type Model,
 	type ModelCost,
 	type ModelCostRates,
@@ -50,15 +51,36 @@ const NO_FUSION_MODEL =
 const id = "github-copilot-compat";
 const name = "GitHub Copilot (Chat Completions / WebSocket)";
 
+type FusionLimits = Pick<Model<Api>, "contextWindow" | "maxTokens">;
+
+// Copilot model IDs a credential allows on each route.
+type Routes = { chatCompletions: ReadonlySet<string>; webSocket: ReadonlySet<string> };
+
+const noRoutes: Routes = { chatCompletions: new Set(), webSocket: new Set() };
+
 export type CopilotCompatProvider = Provider<CopilotApi> & {
+	refreshModels: NonNullable<Provider<CopilotApi>["refreshModels"]>;
 	fusionModels(): ReadonlyMap<string, Model<Api>>;
+	fusionLimits(): FusionLimits;
 };
 
 export default function (pi: ExtensionAPI) {
 	const fusion = createFusionRouter();
 	const provider = createCopilotCompatProvider(fusion);
-	pi.registerProvider(provider);
-	pi.registerVirtualModel(fusionModel(provider, fusion));
+	let limits = provider.fusionLimits();
+	pi.registerProvider({
+		...provider,
+		// Pi copies a virtual model's limits when it registers it, so a refresh that changes them registers it again.
+		// Registering makes Pi refresh again, which finds the same limits.
+		async refreshModels(context) {
+			await provider.refreshModels(context);
+			const next = provider.fusionLimits();
+			if (next.contextWindow === limits.contextWindow && next.maxTokens === limits.maxTokens) return;
+			limits = next;
+			pi.registerVirtualModel(fusionModel(provider, fusion, limits));
+		},
+	});
+	pi.registerVirtualModel(fusionModel(provider, fusion, limits));
 	pi.on("session_compact", (_event, ctx) => fusion.compacted(ctx.sessionManager.getSessionId()));
 	pi.on("model_select", ({ model }, ctx) => {
 		if (model.provider !== id || model.id !== FUSION_MODEL_ID) fusion.forget(ctx.sessionManager.getSessionId());
@@ -84,7 +106,7 @@ export function createCopilotCompatProvider(fusion: FusionRouter = createFusionR
 	// The levels of the credential last seen. A session resolves its model from the static catalog, which
 	// cannot know them, so each request applies them here.
 	let declared = new Map<string, ReadonlySet<string>>();
-	let lastAllowed: ReturnType<typeof allowedRoutes> = { chatCompletions: new Set(), webSocket: new Set() };
+	let lastAllowed: Routes = noRoutes;
 	const forRequest = <M extends Model<Api>>(model: M): M => {
 		if (!convertedIds.has(catalogId(model.id))) return model;
 		const levels = declared.get(catalogId(model.id));
@@ -132,6 +154,26 @@ export function createCopilotCompatProvider(fusion: FusionRouter = createFusionR
 		};
 	};
 	let current = exposedModels(catalog, catalogLimitsOf(undefined));
+	// A model this provider serves over Responses runs on the WebSocket or not at all: `mai-code-2-flash` also
+	// lists /chat/completions and answers 400 there. A Chat Completions entry has the levels its requests accept.
+	const routesOf = (models: readonly Model<Api>[], allowed: Routes) =>
+		new Map(
+			models.flatMap((model): [string, Model<Api>][] => {
+				const wireId = catalogId(model.id);
+				if (responsesIds.has(wireId)) {
+					return model.id === `${wireId}-ws` && allowed.webSocket.has(wireId) ? [[wireId, model]] : [];
+				}
+				return model.id === wireId && allowed.chatCompletions.has(wireId) ? [[wireId, forRequest(model)]] : [];
+			}),
+		);
+	// Before the first reply, `fusion` has the smallest limits of the `-ws` entries it can route to. Without a
+	// credential that allows one, it has those of every plain `-ws` entry.
+	const fusionLimitsOf = (models: readonly Model<Api>[], credential: Credential | undefined): FusionLimits => {
+		const allowed = credential?.type === "oauth" ? allowedRoutes(credential) : noRoutes;
+		const reachable = [...routesOf(models, allowed).values()].filter((model) => hasApi(model, "openai-responses"));
+		return smallestLimits(reachable.length > 0 ? reachable : plainWebSocketModels(models));
+	};
+	let fusionLimits = fusionLimitsOf(current, undefined);
 	const provider = createProvider<CopilotApi>({
 		id,
 		name,
@@ -202,34 +244,29 @@ export function createCopilotCompatProvider(fusion: FusionRouter = createFusionR
 		getAllModels: () => current,
 		async refreshModels(context) {
 			const next = exposedModels(catalog, catalogLimitsOf(context.credential));
-			await context.publish({ update: () => (current = next) });
+			const limits = fusionLimitsOf(next, context.credential);
+			await context.publish({
+				update: () => {
+					current = next;
+					fusionLimits = limits;
+				},
+			});
 		},
-		// A model this provider serves over Responses runs on the WebSocket or not at all: `mai-code-2-flash` also
-		// lists /chat/completions and answers 400 there. A Chat Completions entry has the levels its requests accept.
-		fusionModels: () =>
-			new Map(
-				current.flatMap((model): [string, Model<Api>][] => {
-					const wireId = catalogId(model.id);
-					if (responsesIds.has(wireId)) {
-						return model.id === `${wireId}-ws` && lastAllowed.webSocket.has(wireId) ? [[wireId, model]] : [];
-					}
-					return model.id === wireId && lastAllowed.chatCompletions.has(wireId) ? [[wireId, forRequest(model)]] : [];
-				}),
-			),
+		fusionModels: () => routesOf(current, lastAllowed),
+		fusionLimits: () => fusionLimits,
 	};
 }
 
 // Pi asks `route` for a model before each request of a session whose selection is `fusion`, and sends the request
 // to the model it returns with the session's ID, so the provider finds the session's token.
-function fusionModel(provider: CopilotCompatProvider, fusion: FusionRouter): ExtensionVirtualModel {
+function fusionModel(provider: CopilotCompatProvider, fusion: FusionRouter, limits: FusionLimits): ExtensionVirtualModel {
 	const webSocket = plainWebSocketModels(provider.getModels());
 	return {
 		provider: id,
 		id: FUSION_MODEL_ID,
 		name: "Copilot Fusion (Standard)",
 		thinkingLevels: ["off", ...EFFORT_LEVELS],
-		contextWindow: Math.min(...webSocket.map((model) => model.contextWindow)),
-		maxTokens: Math.min(...webSocket.map((model) => model.maxTokens)),
+		...limits,
 		async route(request, ctx) {
 			const sessionId = ctx.sessionManager.getSessionId();
 			// Pi clamps the level again against its catalog entry, which for a converted model has Pi's built-in levels
@@ -283,6 +320,13 @@ function exposedModels(catalog: readonly Model<Api>[], limits: CatalogLimits): M
 
 function plainWebSocketModels(models: readonly Model<Api>[]): Model<Api>[] {
 	return models.filter((model) => hasApi(model, "openai-responses") && model.id.endsWith("-ws"));
+}
+
+function smallestLimits(models: readonly Model<Api>[]): FusionLimits {
+	return {
+		contextWindow: Math.min(...models.map((model) => model.contextWindow)),
+		maxTokens: Math.min(...models.map((model) => model.maxTokens)),
+	};
 }
 
 // The plain entry holds the recommended size, so Pi compacts early, and `-long` holds the whole prompt budget.
@@ -638,7 +682,7 @@ function effortLevels(credential: OAuthCredential): Map<string, ReadonlySet<stri
 	return levels;
 }
 
-function allowedRoutes(credential: OAuthCredential) {
+function allowedRoutes(credential: OAuthCredential): Routes {
 	const available = new Set(stringList(credential.availableModelIds));
 	const select = (value: unknown) => new Set(stringList(value).filter((modelId) => available.has(modelId)));
 	return {
