@@ -437,6 +437,108 @@ test("long cache retention marks a Claude request's system prompt and last messa
 	assert.ok(marks[3].every(([, mark]) => mark === undefined));
 });
 
+test("a one-hour cache write that Copilot lists in copilot_usage costs twice the input price", async (t) => {
+	const { provider, credentials, models } = setup();
+	await credentials.modify(provider.id, async () => fakeCredential());
+	const model = models.getModel(provider.id, claude);
+	assert.ok(model);
+	const rates = model.cost;
+	const context: Context = { messages: [{ role: "user", timestamp: 0, content: "Hello" }] };
+	// Made-up counts. `prompt_tokens` includes the cache read and every cache write.
+	const prompt = 9_000;
+	const read = 3_000;
+	const output = 40;
+	const row = (token_type: string, token_count: unknown) => ({ token_type, token_count, batch_size: 1_000_000 });
+	const reply = (usage: Record<string, unknown>, copilotUsage?: unknown) => {
+		const chunks = [
+			{ id: "fake-chunk", choices: [{ index: 0, delta: { content: "ok" }, finish_reason: "stop" }] },
+			{ id: "fake-chunk", choices: [], usage, ...(copilotUsage === undefined ? {} : { copilot_usage: copilotUsage }) },
+		];
+		const body = `${chunks.map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`).join("")}data: [DONE]\n\n`;
+		const fetch: typeof globalThis.fetch = async () =>
+			new Response(body, { headers: { "Content-Type": "text/event-stream" } });
+		return fetch;
+	};
+	const usage = (details: Record<string, unknown> = {}) => ({
+		prompt_tokens: prompt,
+		completion_tokens: output,
+		total_tokens: prompt + output,
+		prompt_tokens_details: { cached_tokens: read, ...details },
+	});
+	const counted = (input: number, fiveMinutes: number, oneHour: number | undefined) => {
+		const cost = {
+			input: (rates.input * input) / 1_000_000,
+			output: (rates.output * output) / 1_000_000,
+			cacheRead: (rates.cacheRead * read) / 1_000_000,
+			cacheWrite: (rates.cacheWrite * fiveMinutes + rates.input * 2 * (oneHour ?? 0)) / 1_000_000,
+		};
+		return {
+			input,
+			output,
+			cacheRead: read,
+			cacheWrite: fiveMinutes + (oneHour ?? 0),
+			cacheWrite1h: oneHour,
+			totalTokens: prompt + output,
+			cost: { ...cost, total: cost.input + cost.output + cost.cacheRead + cost.cacheWrite },
+		};
+	};
+	const listed = (fiveMinutes: unknown, oneHour?: unknown) => ({
+		total_nano_aiu: 1,
+		token_details: [
+			row("input", 1),
+			row("cache_read", read),
+			row("cache_write", fiveMinutes),
+			...(oneHour === undefined ? [] : [row("cache_write_1h", oneHour)]),
+			row("output", output),
+		],
+	});
+	const cases: [string, typeof globalThis.fetch, ReturnType<typeof counted>][] = [
+		["a reply whose usage does not name the write", reply(usage(), listed(0, 2_500)), counted(3_500, 0, 2_500)],
+		[
+			"a reply whose usage already names the write",
+			reply(usage({ cache_write_tokens: 2_500 }), listed(0, 2_500)),
+			counted(3_500, 0, 2_500),
+		],
+		[
+			"a reply whose usage names five-minute and one-hour writes",
+			reply(usage({ cache_write_tokens: 3_100 }), listed(600, 2_500)),
+			counted(2_900, 600, 2_500),
+		],
+		["a reply without copilot_usage", reply(usage()), counted(6_000, 0, undefined)],
+		["a reply that lists no one-hour write", reply(usage(), listed(0, 0)), counted(6_000, 0, 0)],
+		["a reply with only a five-minute write", reply(usage(), listed(2_500)), counted(6_000, 0, undefined)],
+		["a one-hour count above the uncached input", reply(usage(), listed(0, 7_000)), counted(6_000, 0, undefined)],
+		["a one-hour count that is not a number", reply(usage(), listed(0, "2500")), counted(6_000, 0, undefined)],
+	];
+	for (const [name, fetch, expected] of cases) {
+		await t.test(name, async () => {
+			const chunks: unknown[] = [];
+			const onProviderStreamEvent = (chunk: unknown) => {
+				chunks.push(chunk);
+			};
+			const simple = await models.completeSimple(model, context, {
+				fetch,
+				cacheRetention: "long",
+				onProviderStreamEvent,
+			});
+			const plain = await models.complete(model, context, { fetch, onProviderStreamEvent });
+			for (const message of [simple, plain]) {
+				assert.equal(message.stopReason, "stop");
+				const { cost } = message.usage;
+				const { cost: expectedCost, ...expectedTokens } = expected;
+				const tokens = Object.fromEntries(
+					Object.keys(expectedTokens).map((key) => [key, message.usage[key as keyof typeof expectedTokens]]),
+				);
+				assert.deepEqual(tokens, expectedTokens);
+				for (const key of ["input", "output", "cacheRead", "cacheWrite", "total"] as const) {
+					assert.ok(Math.abs(cost[key] - expectedCost[key]) < 1e-12, `${key}: ${cost[key]} != ${expectedCost[key]}`);
+				}
+			}
+			assert.equal(chunks.length, 4);
+		});
+	}
+});
+
 test("a model with a pricier long-context tier defaults to the cheaper window and adds a -long variant", async () => {
 	const { provider, credentials, models } = setup();
 	const native = builtinProviders().find((entry) => entry.id === "github-copilot");
