@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { type TestContext, test } from "node:test";
 import {
 	type Api,
@@ -13,13 +16,18 @@ import {
 	type Provider,
 } from "@earendil-works/pi-ai";
 import { clampThinkingLevel } from "@earendil-works/pi-ai/models";
-import type {
-	ExtensionAPI,
-	ExtensionContext,
-	ExtensionVirtualModel,
-	ModelRouteReason,
+import {
+	createAgentSessionFromServices,
+	createAgentSessionServices,
+	type ExtensionAPI,
+	type ExtensionContext,
+	type ExtensionVirtualModel,
+	ModelRuntime,
+	type ModelRouteReason,
+	SessionManager,
+	SettingsManager,
 } from "@earendil-works/pi-coding-agent";
-import extension from "./index.ts";
+import extension, { createCopilotCompatProvider } from "./index.ts";
 
 const catalogHost = "api.business.githubcopilot.test";
 const token = `tid=fake;proxy-ep=${catalogHost.replace("api.", "proxy.")};`;
@@ -920,4 +928,97 @@ test("selecting another model while the routing call runs keeps its result from 
 		[routed, null],
 		[routed, "second-token"],
 	]);
+});
+
+// A Pi session whose selection is `fusion`, with the extension loaded by Pi itself. Nothing reaches the network.
+async function fusionSession(t: TestContext, credential: OAuthCredential) {
+	t.mock.method(globalThis, "fetch", async () => assert.fail("Unexpected network request"));
+	const root = mkdtempSync(join(tmpdir(), "fusion-limits-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const credentials = new InMemoryCredentialStore();
+	await credentials.modify("github-copilot-compat", async () => credential);
+	const modelRuntime = await ModelRuntime.create({ credentials, modelsPath: null });
+	const registrations = t.mock.method(modelRuntime, "registerVirtualModel");
+	const services = await createAgentSessionServices({
+		cwd: root,
+		agentDir: join(root, "agent"),
+		modelRuntime,
+		settingsManager: SettingsManager.inMemory(),
+		resourceLoaderOptions: {
+			extensionFactories: [{ name: "copilot", factory: extension }],
+			noExtensions: true,
+			noSkills: true,
+			noPromptTemplates: true,
+			noThemes: true,
+			noContextFiles: true,
+		},
+	});
+	const model = modelRuntime.getModel("github-copilot-compat", "fusion");
+	assert.ok(model);
+	const { session } = await createAgentSessionFromServices({
+		services,
+		sessionManager: SessionManager.inMemory(root),
+		model,
+		noTools: "all",
+	});
+	t.after(() => session.dispose());
+	return {
+		session,
+		// What Pi shows before the first reply: the context usage's window and the selection's output limit.
+		limits: () => [session.getContextUsage()?.contextWindow, session.model?.maxTokens],
+		registrations: () => registrations.mock.calls.length,
+		storeCredential: (next: OAuthCredential) => credentials.modify("github-copilot-compat", async () => next),
+		refresh: () => modelRuntime.refresh({ allowNetwork: false }),
+	};
+}
+
+const catalogSizes = {
+	contextWindows: { [other]: { full: 400_000 }, [routed]: { full: 300_000, recommended: 150_000 } },
+	maxOutputTokens: { [other]: 64_000, [routed]: 100_000 },
+};
+
+test("before the first reply, fusion has the smallest catalog limits of the -ws routes the login allows", async (t) => {
+	const { session, limits, registrations, refresh } = await fusionSession(t, fakeCredential(catalogSizes));
+	assert.equal(session.model?.id, "fusion");
+	assert.equal(session.routedModel, undefined);
+	assert.deepEqual(limits(), [150_000, 64_000]);
+	const registered = registrations();
+	for (let i = 0; i < 3; i++) await refresh();
+	assert.deepEqual(limits(), [150_000, 64_000]);
+	assert.equal(registrations(), registered);
+});
+
+test("a refresh that reads a new catalog updates the selected fusion once, and the next refresh registers nothing", async (t) => {
+	const { limits, registrations, storeCredential, refresh } = await fusionSession(t, fakeCredential(catalogSizes));
+	const registered = registrations();
+	await storeCredential(
+		fakeCredential({
+			webSocketModelIds: [routed],
+			contextWindows: { [routed]: { full: 300_000 } },
+			maxOutputTokens: { [routed]: 100_000 },
+		}),
+	);
+	await refresh();
+	assert.deepEqual(limits(), [300_000, 100_000]);
+	assert.equal(registrations(), registered + 1);
+	for (let i = 0; i < 3; i++) await refresh();
+	assert.deepEqual(limits(), [300_000, 100_000]);
+	assert.equal(registrations(), registered + 1);
+});
+
+test("with a login whose catalog could not be read, fusion keeps the smallest built-in limits of the plain -ws entries", async (t) => {
+	const builtin = createCopilotCompatProvider()
+		.getModels()
+		.filter(({ id }) => id.endsWith("-ws"));
+	const fallback = [
+		Math.min(...builtin.map(({ contextWindow }) => contextWindow)),
+		Math.min(...builtin.map(({ maxTokens }) => maxTokens)),
+	];
+	// A login or refresh whose catalog request fails stores empty lists.
+	const credential = fakeCredential({ chatCompletionsModelIds: [], webSocketModelIds: [] });
+	const { limits, registrations, refresh } = await fusionSession(t, credential);
+	assert.deepEqual(limits(), fallback);
+	for (let i = 0; i < 3; i++) await refresh();
+	assert.deepEqual(limits(), fallback);
+	assert.equal(registrations(), 1);
 });

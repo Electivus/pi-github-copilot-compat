@@ -134,7 +134,7 @@ Measured on a Copilot Business account in December 2026, against Pi 1.7.0's buil
 
 When nothing else sets it, Pi sends the output limit as a Chat Completions request's `max_tokens`, and as `max_output_tokens` on the WebSocket. Copilot answered HTTP 200 to two Chat Completions requests on `claude-sonnet-5` with `max_tokens: 128000`, so the built-in limit above the catalog's did not fail a request there.
 
-A credential from 0.9.1 or earlier has no output limits or prices from the catalog. It keeps Pi's built-in values until its next refresh or login. The `fusion` entry's context window and output limit before the first reply still come from Pi's built-in catalog.
+A credential from 0.9.1 or earlier has no output limits or prices from the catalog. It keeps Pi's built-in values until its next refresh or login.
 
 ### Prompt cache
 
@@ -178,7 +178,7 @@ Measured the same day through Pi, with thinking at `high` and tools on: a `fusio
 
 `fusion` offers every thinking level. The level you pick moves to the next higher level the routed model supports, or to its highest level when none is higher. On a model converted to Chat Completions, such as Claude, the supported levels are the ones Copilot declares for it, as in [Reasoning effort](#reasoning-effort). So when Copilot declares `low` through `max`, `off` and `minimal` become `low`.
 
-Before the first reply, the picker shows the smallest context window among the `-ws` models of Pi's built-in catalog, because the routed model is not known yet. After the first reply, Pi uses the routed model's context window for context usage and compaction.
+Before the first reply, the routed model is not known yet, so `fusion` has the smallest context window and the smallest output limit among the `-ws` entries it can route to: those whose model your credential allows on `ws:/responses`, with the sizes Copilot's catalog lists for your account (see [Context size](#context-size) and [Output limit and prices](#output-limit-and-prices)). A refresh that changes them updates `fusion`, also in a session that already has it selected. Pi runs that refresh after a login as well, according to its code. When your credential allows no `-ws` model, `fusion` takes the smallest values among every `-ws` entry of this provider; when the catalog could not be read, those are Pi's built-in sizes. This was checked offline against Pi 1.8.0 with a made-up catalog, through the context usage of a session before its first reply and through repeated refreshes; it was not measured on a live account. After the first reply, Pi uses the routed model's context window for context usage and compaction.
 
 Pi lists `fusion` for any login of this provider, because a virtual model is available whenever its provider has credentials, according to Pi's documentation. When your credential allows no model that `fusion` can run on, a request on `fusion` ends with an error that says so.
 
