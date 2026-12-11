@@ -1,14 +1,21 @@
 # Changelog
 
-## [0.11.3]
+## [0.12.1]
 
 ### Fixed
 
-- A `-ws` model's `error` frame now reaches Pi as an error with the frame's status, code and message, each cut to a fixed length. Until now every such frame became `Copilot WebSocket returned a protocol error`, so Pi neither compacted on a context overflow nor retried a rate limit. Other fields of the frame stay out of the error. Checked offline against Pi 1.9.1 with made-up frames, where Pi's `isContextOverflow` recognizes a `context_length_exceeded` frame and `isRetryableAssistantError` a 429; not checked on a live account. See [Errors and timeouts on WebSocket models](README.md#errors-and-timeouts-on-websocket-models).
+- A `-ws` model's `error` frame now reaches Pi as an error with the frame's status, code and message, each cut to a fixed length. Until now every such frame became `Copilot WebSocket returned a protocol error`, so Pi neither compacted on a context overflow nor retried a rate limit. Other fields of the frame stay out of the error. Checked offline against Pi 1.9.1 on December 11, 2026 with made-up frames, where Pi's `isContextOverflow` recognizes a `context_length_exceeded` frame and `isRetryableAssistantError` a 429; not checked on a live account. See [Errors and timeouts on WebSocket models](README.md#errors-and-timeouts-on-websocket-models).
 
 ### Added
 
-- A `-ws` request fails with `Copilot WebSocket idle timeout` when the socket sends no frame for Pi's `timeoutMs`, which Pi sets from its HTTP idle timeout (five minutes by default). Until now only the handshake had a limit, and a silent open socket left the turn waiting. Pi retries the error. Shown by offline tests against Pi 1.9.1.
+- A `-ws` request fails with `Copilot WebSocket idle timeout` when the socket sends no frame for Pi's `timeoutMs`, which Pi sets from its HTTP idle timeout (five minutes by default). Until now only the handshake had a limit, and a silent open socket left the turn waiting. Pi retries the error. Shown by offline tests against Pi 1.9.1 on December 11, 2026.
+
+## [0.12.0]
+
+### Added
+
+- Pi's footer shows the Copilot premium request allowance while a model of this provider is selected, such as `Copilot 58.3% of 300 premium requests left · resets 2027-01-01`. It comes from the `x-quota-snapshot-*` header of a Chat Completions reply and from `copilot_quota_snapshots` on the WebSocket's `response.completed` frame, the formats VS Code's Copilot Chat reads. Usage extensions for Pi filter on the native `github-copilot` provider, so they never showed it for this one. Checked offline against Pi 1.9.1 with made-up values by the tests in `quota.test.ts`; not checked on a live account. See [Allowance and error hints](README.md#allowance-and-error-hints).
+- A Chat Completions error with HTTP 401, 402, 403 or 429 gets a line that says what to do: sign in again, wait for the monthly reset or allow paid premium requests, check the plan and model policy, or wait. The test `a hint never changes whether Pi retries or compacts after the error` checks that Pi's retry and compaction decisions stay the same with the hint. WebSocket errors get no hint.
 
 ## [0.11.2]
 

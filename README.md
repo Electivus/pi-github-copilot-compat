@@ -88,9 +88,9 @@ Measured over the WebSocket on `gpt-6-luna-ws` in December 2026, one run each:
 
 ### Errors and timeouts on WebSocket models
 
-When Copilot answers a `-ws` request with an `error` frame, the error Pi sees has the frame's status, its `error.code` (or `error.type`) and its `error.message`, each cut to a fixed length. No other field of the frame reaches the error. Pi reads that text to decide what to do: a context overflow such as `context_length_exceeded` starts a compaction, and a 429 rate limit is retried. Shown offline against Pi 1.9.1 by the test `a WebSocket error frame reaches Pi with the code and message that decide compaction or retry`, with made-up frames in the shape of OpenAI's Responses WebSocket; not checked against an error from a live account.
+When Copilot answers a `-ws` request with an `error` frame, the error Pi sees has the frame's status, its `error.code` (or `error.type`) and its `error.message`, each cut to a fixed length. No other field of the frame reaches the error. Pi reads that text to decide what to do: a context overflow such as `context_length_exceeded` starts a compaction, and a 429 rate limit is retried. Shown offline against Pi 1.9.1 on December 11, 2026 by the test `a WebSocket error frame reaches Pi with the code and message that decide compaction or retry`, with made-up frames in the shape of OpenAI's Responses WebSocket; not checked against an error from a live account.
 
-A `-ws` request fails when the socket sends no frame for the time in Pi's `timeoutMs`, which Pi sets from its HTTP idle timeout (five minutes by default; disabled sets no limit). The limit runs from the request to the first frame and again after each frame, so a long answer that keeps streaming is not cut. Pi retries that error. The handshake keeps its own limit, Pi's `websocketConnectTimeoutMs`. Shown by the tests in `websocket.test.ts` and by the test above.
+A `-ws` request fails when the socket sends no frame for the time in Pi's `timeoutMs`, which Pi sets from its HTTP idle timeout (five minutes by default; disabled sets no limit). The limit runs from the request to the first frame and again after each frame, so a long answer that keeps streaming is not cut. Pi retries that error. The handshake keeps its own limit, Pi's `websocketConnectTimeoutMs`. Shown offline on December 11, 2026 by the tests in `websocket.test.ts` and by the test above.
 
 ### Context size
 
@@ -165,6 +165,18 @@ So long retention costs more per write and pays off when a session has pauses ov
 
 Converted Claude models also declare these two lifetimes, which makes them eligible for Pi's cache warming under any retention. Pi's `cacheWarming` setting is `"idle"` by default, so warming is on unless you turn it off. Each warm repeats the last request with a one-token output cap; when measured, that request read the whole prompt from the cache, so it is billed at the cache-read price plus one output token.
 
+### Allowance and error hints
+
+Copilot reports the account's premium request allowance with each reply: in an `x-quota-snapshot-*` header on Chat Completions, and in `copilot_quota_snapshots` on the WebSocket's `response.completed` frame. VS Code reads both. Usage extensions for Pi look only at the native `github-copilot` provider, so this extension shows the allowance itself, in Pi's footer, while a model of this provider is selected:
+
+```
+Copilot 58.3% of 300 premium requests left · resets 2027-01-01
+```
+
+The line turns to the warning color at 10% or less, and clears when you select another provider's model. A reply without a valid snapshot leaves the last line as it was. The code reads the header and frame formats that VS Code's Copilot Chat parses; the tests check them with made-up values, and the line has not been checked against a live account.
+
+When a Chat Completions request fails with HTTP 401, 402, 403 or 429, the error message gets one more line that says what to do, such as signing in again or waiting for the monthly reset. Pi decides whether to retry or compact from the error text, so a test checks that the hint changes neither decision for any status. The WebSocket answers no HTTP status after its handshake, so its errors get no hint.
+
 ## Copilot Fusion
 
 The model `fusion`, listed as **Copilot Fusion (Standard)**, lets Copilot pick the model for a session. It is a Pi virtual model. Before each request of a session whose selection is `fusion`, Pi asks the extension which model to use. On the first request of a session, the extension sends the last user message to Copilot's `/auto` endpoint. Copilot answers with a model and a session token. Every request of the session then runs on that model's entry in this provider and carries the token. Each reply names the routed model, and Pi's footer shows it next to the selection, as in `fusion • high → gpt-6-luna-ws • high`.
@@ -227,7 +239,8 @@ The tests use fake credentials and replace `fetch` and `WebSocket`; an unexpecte
 | `index.ts` | The provider, the login with catalog discovery, the model filter, the reasoning-effort mapping and the `fusion` virtual model |
 | `websocket.ts` | A `fetch` that sends a Responses request over a WebSocket and returns the frames as server-sent events |
 | `fusion.ts` | The Copilot Fusion routing: the `/auto` call and each session's routed model and token |
-| `test.ts`, `websocket.test.ts`, `fusion.test.ts` | Their tests |
+| `quota.ts` | Reading the allowance from a reply, the footer line, and the hints per HTTP status |
+| `test.ts`, `websocket.test.ts`, `fusion.test.ts`, `quota.test.ts` | Their tests |
 
 ## Repository settings
 
