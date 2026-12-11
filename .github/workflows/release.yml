@@ -26,10 +26,10 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: '24'
+      # Check before the release: scripts/check-changes.ts rejects the version change that the release itself makes.
+      - run: npm ci --ignore-scripts && npm run check && npm test
       - id: release
         run: node scripts/release.ts >> "$GITHUB_OUTPUT"
-      - if: steps.release.outputs.version
-        run: npm ci --ignore-scripts && npm run check && npm test
       - if: steps.release.outputs.version
         env:
           VERSION: ${{ steps.release.outputs.version }}
