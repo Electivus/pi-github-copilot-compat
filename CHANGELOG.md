@@ -7,6 +7,12 @@
 - The footer line now adds what the session's replies cost, such as `Copilot premium requests unlimited · 0.02 AIU this session`, from the `copilot_usage.total_nano_aiu` that Copilot lists on each Chat Completions reply and on the WebSocket's `response.completed` frame. Until now an account without a fixed allowance saw the same line for the whole session. Measured on December 11, 2026, directly against the API with Pi's credential on a Copilot Business account billed by token: the WebSocket frame reported an unlimited allowance (`entitlement: "-1"`, 100% left) and 22225000 nano AIU for a short reply, and Chat Completions replies on `gemini-4-neon` carried no quota header. The footer is checked offline against Pi 1.9.1 with that frame by the test `an account without a fixed allowance sees what each session's replies cost move with every reply`. See [Allowance and error hints](README.md#allowance-and-error-hints).
 - Each Chat Completions chunk is read for `copilot_quota_snapshots` too, in case Copilot sends them there; a new session shows its own cost, or clears the line.
 
+## [0.16.2]
+
+### Changed
+
+- Each `-ws` entry now declares a 30-minute prompt cache lifetime under short retention, up from 5 minutes, so Pi warms its cache every 27 minutes instead of every 4.5. Measured on a Copilot Business account on December 11, 2026, through Pi 1.9.1, on `gpt-6-luna-ws`, in two samples one interval each: a repeated 31,500-token prompt was read from the cache after 30 minutes and written again after 45. A session warmed with Pi's own options at 27, 54 and 81 minutes still read the whole prompt at 90 minutes, and one without warms wrote it again. See [Cache warming](README.md#cache-warming).
+
 ## [0.16.1]
 
 ### Fixed

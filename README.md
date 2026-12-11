@@ -192,26 +192,27 @@ Pi warms a prompt cache only on a model that declares how long the cache lasts. 
 | Entry | Short retention (default) | Long retention |
 | --- | --- | --- |
 | Claude on Chat Completions | 5 minutes | 1 hour |
-| `-ws` (Responses over WebSocket) | 5 minutes | none |
+| `-ws` (Responses over WebSocket) | 30 minutes | none |
 | Gemini and other models Copilot serves on Chat Completions | none | none |
 
-The five minutes on `-ws` entries are the low end of [OpenAI's prompt caching guide](https://developers.openai.com/api/docs/guides/prompt-caching), which says an in-memory entry typically stays for around 5 to 10 minutes of inactivity. Pi sends the next warm at 90% of the lifetime, so if Copilot dropped the entry sooner, a warm would write the prompt again at the cache write price instead of reading it.
+The 30 minutes on `-ws` entries come from measurements on a Copilot Business account on December 11, 2026, on `gpt-6-luna-ws` with short retention. Pi sends the next warm at 90% of the lifetime, at 27 minutes, so if Copilot dropped the entry sooner, a warm would write the prompt again at the cache write price instead of reading it. Up to 0.16.0 the extension declared 5 minutes, the low end of [OpenAI's prompt caching guide](https://developers.openai.com/api/docs/guides/prompt-caching), and Pi warmed every 4.5 minutes.
 
-Measured on a Copilot Business account on December 11, 2026, on `gpt-6-luna-ws` through Pi 1.8.0 and this extension before 0.14.0, with short retention, one run per interval. Each run sent a 31,500-token prompt, then the same prompt on a new WebSocket with the same session ID and no `previous_response_id`, as a warm goes out now:
+Each run sent a 31,500-token prompt, then the same prompt again on a new WebSocket with the same session ID and no `previous_response_id`, as a warm goes out. One run per interval and sample. The first sample ran through Pi 1.8.0 from 15:33 to 15:43 UTC for the short intervals and through Pi 1.9.1 from 15:49 UTC for the long ones, which stopped after 45 minutes; the second ran through Pi 1.9.1 from 19:42 to 21:12 UTC:
 
-| Second request after | Cache read | Cache write |
+| Second request after | First sample: cache read / write | Second sample: cache read / write |
 | --- | --- | --- |
-| 15 s | 31,525 | 0 |
-| 270 s | 31,525 | 0 |
-| 330 s | 31,524 | 0 |
-| 600 s | 31,525 | 0 |
-| 270 s, sent with Pi's warm options | 31,526 | 0 |
+| 15, 270, 330 and 600 s | whole prompt / 0 | not run |
+| 15 min | 31,526 / 0 | 31,527 / 0 |
+| 20 min | 31,527 / 0 | 31,525 / 0 |
+| 30 min | 31,526 / 0 | 31,527 / 0 |
+| 45 min | 0 / 31,526 | 0 / 31,528 |
+| 60, 75 and 90 min | not run | 0 / whole prompt |
 
-The warm returned 5 output tokens. The entry lasted at least 600 seconds without a warm, so this run does not show whether a warm extends it, nor where it expires.
+So in both samples the entry lasted at least 30 minutes and was gone at 45. The second sample also checked whether a warm extends the entry. A session that sent a warm with Pi's own options at 27, 54 and 81 minutes read the whole prompt from the cache on each warm and on a normal request at 90 minutes, and each warm returned 5 output tokens. A session without warms wrote the whole prompt again at 90 minutes. Two samples on one model and one account do not show that every `-ws` model or account keeps its entries that long.
 
 With long retention, Pi asks the Responses API for `prompt_cache_retention: "24h"`. OpenAI's guide says such an entry typically stays for around 30 minutes and up to 24 hours. Nothing measured says how Copilot treats that field, so the `-ws` entries declare no lifetime for long retention and Pi does not warm them under it.
 
-A warm on a `-ws` entry repeats the last request whole, on a WebSocket of its own that closes after it, with the same `prompt_cache_key` and no `previous_response_id`. It never becomes the session's [continuation](#connection-reuse-on-websocket-models), so the next real request still sends only its new items on the session's socket. Pi raises the warm's one-token output cap to 16, the Responses API's minimum, so a warm can bill up to 16 output tokens. The offline test `a WebSocket model declares a five-minute cache, and Pi's warm leaves the session's continuation alone` in `test.ts` checks this against Pi 1.9.1 with a fake socket.
+A warm on a `-ws` entry repeats the last request whole, on a WebSocket of its own that closes after it, with the same `prompt_cache_key` and no `previous_response_id`. It never becomes the session's [continuation](#connection-reuse-on-websocket-models), so the next real request still sends only its new items on the session's socket. Pi raises the warm's one-token output cap to 16, the Responses API's minimum, so a warm can bill up to 16 output tokens. The offline test `a WebSocket model declares a 30-minute cache, and Pi's warm leaves the session's continuation alone` in `test.ts` checks this against Pi 1.9.1 with a fake socket.
 
 Pi decides when to warm, and only when it expects to save at least USD 0.05, by its own estimate. Pi does not warm the requests of `fusion` or `fusion-high`, because Pi warms only requests on the model the session selected, and Fusion routes each one to another model. Set `"cacheWarming": "off"` in Pi's global settings to turn warming off.
 

@@ -1067,7 +1067,7 @@ test("a WebSocket model sends a thinking level change as configuration_update it
 	assert.equal(frames[1].reasoning?.effort, frames[0].reasoning?.effort);
 });
 
-test("a WebSocket model declares a five-minute cache, and Pi's warm leaves the session's continuation alone", async (t) => {
+test("a WebSocket model declares a 30-minute cache, and Pi's warm leaves the session's continuation alone", async (t) => {
 	const { provider, credentials, models } = setup();
 	await credentials.modify(provider.id, async () =>
 		fakeCredential({
@@ -1078,8 +1078,8 @@ test("a WebSocket model declares a five-minute cache, and Pi's warm leaves the s
 	);
 	const [model] = await models.getAvailable(provider.id);
 	assert.equal(model.id, websocketAlias);
-	assert.deepEqual(model.promptCache, { short: 300 });
-	assert.equal(getPromptCacheTtlMs(model, { cacheRetention: "short" }), 300_000);
+	assert.deepEqual(model.promptCache, { short: 1800 });
+	assert.equal(getPromptCacheTtlMs(model, { cacheRetention: "short" }), 1_800_000);
 	assert.equal(getPromptCacheTtlMs(model, { cacheRetention: "long" }), undefined);
 	assert.equal(getPromptCacheTtlMs(model, { cacheRetention: "none" }), undefined);
 
