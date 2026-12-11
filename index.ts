@@ -399,15 +399,15 @@ function exposedModels(catalog: readonly Model<Api>[], limits: CatalogLimits): M
 		};
 		const variants: Model<CopilotApi>[] = [chatCompletionsModel(model)];
 		if (hasApi(model, "openai-responses")) {
-			// OpenAI documents that an in-memory prompt cache entry typically lasts five to ten minutes when idle, so Pi
-			// can warm it. Nothing measured says how long Copilot keeps the entry under long retention, so that tier
-			// declares no lifetime and Pi does not warm it.
+			// Measured on Copilot: an entry was still read after 30 minutes and gone after 45, so Pi warms it at 27.
+			// Nothing measured says how long Copilot keeps the entry under long retention, so that tier declares no
+			// lifetime and Pi does not warm it.
 			variants.push({
 				...model,
 				id: `${model.id}-ws`,
 				provider: id,
 				name: `${model.name} (WebSocket)`,
-				promptCache: { short: 300 },
+				promptCache: { short: 1800 },
 			});
 		}
 		const window = limits.contextWindows[model.id];
