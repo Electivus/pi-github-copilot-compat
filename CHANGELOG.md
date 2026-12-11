@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.16.1]
+
+### Fixed
+
+- A `fusion` request now uses the thinking level saved for the routed entry in Pi's `modelThinkingLevels` setting (`Ctrl+S` in `/thinking`), such as `github-copilot-compat/gpt-6-luna-ws`, instead of the level picked for `fusion`. Until now the saved level was ignored, because Pi applies it only when you pick that entry. A routed entry with no saved level keeps `fusion`'s level, and a Chat Completions entry still moves the level to the nearest one Copilot declares. Shown offline against Pi 1.9.1 by the tests `a route uses the level saved for the routed model, and Fusion's level for a model with none`, `a saved level that is not a Pi level, or saved for another provider's model, leaves Fusion's level` and `a level saved for a Chat Completions model moves to the nearest level Copilot declares for it`; not checked on a live account. See [Copilot Fusion](README.md#copilot-fusion).
+
 ## [0.16.0]
 
 ### Added
