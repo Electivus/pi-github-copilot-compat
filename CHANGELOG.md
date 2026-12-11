@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.14.0]
+
+### Changed
+
+- A `-ws` model keeps its WebSocket open between the requests of a Pi session, and a request that continues the previous one sends only its new items with `previous_response_id`, as Pi's Codex WebSocket does. A request that changes the earlier transcript or its settings sends its whole input, and a continued request that Copilot refuses before any output goes out again whole on a new socket. See [Connection reuse on WebSocket models](README.md#connection-reuse-on-websocket-models). Checked offline against Pi 1.9.1 with a made-up socket, and live on a Copilot Business account on December 11, 2026 with Pi 1.9.0 and `gpt-5.3-codex-ws`: a tool result and a follow-up question each went out as one item (about 1.1 KB instead of 9 KB) on the same socket, and the answers used the earlier turns. How Copilot bills the initiator on a reused socket was not shown.
+
 ## [0.13.0]
 
 ### Added

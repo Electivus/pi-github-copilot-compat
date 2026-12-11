@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { setImmediate } from "node:timers/promises";
-import { copilotResponsesWebSocketFetch } from "./websocket.ts";
+import { closeCopilotWebSocketSessions, copilotResponsesWebSocketFetch } from "./websocket.ts";
 
 const base = "https://copilot.example.test";
 const endpoint = `${base}/responses`;
@@ -20,6 +20,10 @@ function mockTransport(t: TestContext) {
 		readonly headers: Headers;
 		readonly sent: string[] = [];
 		closed = false;
+
+		get readyState() {
+			return this.closed ? 3 : 1;
+		}
 
 		constructor(url: string, options: { headers: Headers }) {
 			super();
@@ -49,7 +53,10 @@ function mockTransport(t: TestContext) {
 
 	const nativeSocket = globalThis.WebSocket;
 	Object.defineProperty(globalThis, "WebSocket", { value: MockSocket });
-	t.after(() => Object.defineProperty(globalThis, "WebSocket", { value: nativeSocket }));
+	t.after(() => {
+		closeCopilotWebSocketSessions();
+		Object.defineProperty(globalThis, "WebSocket", { value: nativeSocket });
+	});
 	t.mock.method(globalThis, "fetch", () => assert.fail("Unexpected HTTP request"));
 	return { sockets, first: opened.promise };
 }
@@ -297,6 +304,215 @@ for (const timeout of [0, 1]) {
 	});
 }
 
+// Frames Copilot answers a request with: one reasoning item, one message, and the terminal event.
+function answer(n: number, id: string | undefined = `resp_${n}`): string[] {
+	const reasoning = { type: "reasoning", id: `rs_${n}`, summary: [] };
+	const message = {
+		type: "message",
+		id: `msg_${n}`,
+		role: "assistant",
+		content: [{ type: "output_text", text: `reply ${n}`, annotations: [] }],
+	};
+	return [
+		JSON.stringify({ type: "response.output_item.done", output_index: 0, item: reasoning }),
+		JSON.stringify({ type: "response.output_item.done", output_index: 1, item: message }),
+		JSON.stringify({ type: "response.completed", response: { id, status: "completed" } }),
+	];
+}
+
+// The items Pi sends back for `answer(n)`: the reasoning as received, the message under another ID.
+function replayed(n: number) {
+	return [
+		{ type: "reasoning", id: `rs_${n}`, summary: [] },
+		{
+			type: "message",
+			id: `msg_pi_${n}`,
+			role: "assistant",
+			status: "completed",
+			content: [{ type: "output_text", text: `reply ${n}`, annotations: [] }],
+		},
+	];
+}
+
+function sessionRequest(input: unknown[], headers: Record<string, string> = {}, signal?: AbortSignal): RequestInit {
+	return {
+		method: "POST",
+		headers: { "X-Initiator": "agent", Authorization: "Bearer example", ...headers },
+		body: JSON.stringify({ model: "display-model", input, stream: true, max_output_tokens: 1000 - input.length }),
+		signal,
+	};
+}
+
+async function complete(socket: { message(data: string): void }, response: Response, frames: string[]) {
+	const text = response.text();
+	for (const frame of frames) socket.message(frame);
+	return text;
+}
+
+const firstInput = [{ role: "user", content: "Hello" }];
+const toolResult = { type: "function_call_output", call_id: "call_1", output: "found" };
+
+test("a session keeps its socket and sends only the new items after the previous response", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const { first, sockets } = mockTransport(t);
+	const fetch = copilotResponsesWebSocketFetch(base, "wire-model", 15_000, 0, "session-a");
+	const pending = fetch(endpoint, sessionRequest(firstInput, { "X-Initiator": "user" }));
+	const socket = await first;
+	socket.open();
+	await complete(socket, await pending, answer(1));
+	assert.equal(socket.closed, false);
+
+	const second = [...firstInput, ...replayed(1), toolResult];
+	const response = await complete(socket, await startContinued(fetch(endpoint, sessionRequest(second)), socket), answer(2));
+	assert.match(response, /reply 2/);
+	assert.equal(sockets.length, 1);
+	assert.deepEqual(JSON.parse(socket.sent[1]), {
+		type: "response.create",
+		model: "wire-model",
+		input: [toolResult],
+		previous_response_id: "resp_1",
+		initiator: "agent",
+		max_output_tokens: 1000 - second.length,
+	});
+	assert.equal(JSON.parse(socket.sent[0]).initiator, "user");
+
+	t.mock.timers.tick(5 * 60_000 - 1);
+	assert.equal(socket.closed, false);
+	t.mock.timers.tick(1);
+	assert.equal(socket.closed, true);
+});
+
+// A continued request resolves on its first event, so the test sends that event before it awaits the response.
+async function startContinued(pending: Promise<Response>, socket: { message(data: string): void; sent: string[] }) {
+	await setImmediate();
+	assert.ok(JSON.parse(socket.sent.at(-1) ?? "{}").previous_response_id, "expected a continued request");
+	socket.message(JSON.stringify({ type: "response.created", response: {} }));
+	return pending;
+}
+
+test("a request that changes the transcript, the settings, or follows a response without an ID goes out whole", async (t) => {
+	const { first } = mockTransport(t);
+	const fetch = copilotResponsesWebSocketFetch(base, "wire-model", 15_000, 0, "session-b");
+	const pending = fetch(endpoint, sessionRequest(firstInput));
+	const socket = await first;
+	socket.open();
+	await complete(socket, await pending, answer(1));
+
+	// The replayed message has other text than the response had.
+	const edited = [...firstInput, replayed(1)[0], { ...replayed(1)[1], content: [{ type: "output_text", text: "x" }] }, toolResult];
+	await complete(socket, await fetch(endpoint, sessionRequest(edited)), answer(2));
+	assert.equal(JSON.parse(socket.sent[1]).previous_response_id, undefined);
+	assert.equal(JSON.parse(socket.sent[1]).input.length, edited.length);
+
+	// The previous request was not continued, but it is the baseline now. Other settings go out whole.
+	const next = [...edited, ...replayed(2), toolResult];
+	const init = sessionRequest(next);
+	init.body = JSON.stringify({ ...JSON.parse(String(init.body)), reasoning: { effort: "low" } });
+	await complete(socket, await fetch(endpoint, init), answer(3, undefined));
+	assert.equal(JSON.parse(socket.sent[2]).previous_response_id, undefined);
+
+	// Without a response ID there is nothing to continue.
+	await complete(socket, await fetch(endpoint, sessionRequest([...next, ...replayed(3), toolResult])), answer(4));
+	assert.equal(JSON.parse(socket.sent[3]).previous_response_id, undefined);
+});
+
+test("a continued request that Copilot refuses goes out whole on a new socket", async (t) => {
+	const { first, sockets } = mockTransport(t);
+	const fetch = copilotResponsesWebSocketFetch(base, "wire-model", 15_000, 0, "session-c");
+	const pending = fetch(endpoint, sessionRequest(firstInput));
+	const socket = await first;
+	socket.open();
+	await complete(socket, await pending, answer(1));
+
+	const second = [...firstInput, ...replayed(1), toolResult];
+	const retried = fetch(endpoint, sessionRequest(second));
+	await setImmediate();
+	assert.equal(JSON.parse(socket.sent[1]).previous_response_id, "resp_1");
+	socket.message('{"type":"error","error":{"code":"previous_response_not_found"}}');
+	assert.equal(socket.closed, true);
+	await setImmediate();
+	assert.equal(sockets.length, 2);
+	sockets[1].open();
+	const text = await complete(sockets[1], await retried, answer(2));
+	assert.doesNotMatch(text, /error/);
+	assert.deepEqual(JSON.parse(sockets[1].sent[0]).input, second);
+	assert.equal(JSON.parse(sockets[1].sent[0]).previous_response_id, undefined);
+
+	// The session stops continuing requests but keeps its socket.
+	const third = [...second, ...replayed(2), toolResult];
+	await complete(sockets[1], await fetch(endpoint, sessionRequest(third)), answer(3));
+	assert.equal(sockets.length, 2);
+	assert.deepEqual(JSON.parse(sockets[1].sent[1]).input, third);
+});
+
+test("a session opens a new socket for new handshake headers, a second request in flight, or after an abort", async (t) => {
+	const { first, sockets } = mockTransport(t);
+	const fetch = copilotResponsesWebSocketFetch(base, "wire-model", 15_000, 0, "session-d");
+	const pending = fetch(endpoint, sessionRequest(firstInput));
+	const socket = await first;
+	socket.open();
+	await complete(socket, await pending, answer(1));
+
+	// A renewed token needs a new handshake.
+	const renewed = fetch(endpoint, sessionRequest(firstInput, { Authorization: "Bearer renewed" }));
+	await setImmediate();
+	assert.equal(socket.closed, true);
+	assert.equal(sockets.length, 2);
+	sockets[1].open();
+	const inFlight = await renewed;
+
+	// The session's socket is busy, so a concurrent request gets a socket of its own that closes after it.
+	const concurrent = fetch(endpoint, sessionRequest(firstInput, { Authorization: "Bearer renewed" }));
+	await setImmediate();
+	assert.equal(sockets.length, 3);
+	sockets[2].open();
+	await complete(sockets[2], await concurrent, answer(3));
+	assert.equal(sockets[2].closed, true);
+	await complete(sockets[1], inFlight, answer(2));
+	assert.equal(sockets[1].closed, false);
+
+	const controller = new AbortController();
+	const aborted = await fetch(endpoint, sessionRequest(firstInput, { Authorization: "Bearer renewed" }, controller.signal));
+	assert.equal(sockets.length, 3);
+	const rejected = assert.rejects(aborted.text(), { name: "AbortError" });
+	controller.abort();
+	await rejected;
+	assert.equal(sockets[1].closed, true);
+
+	const after = fetch(endpoint, sessionRequest(firstInput, { Authorization: "Bearer renewed" }));
+	await setImmediate();
+	assert.equal(sockets.length, 4);
+	sockets[3].open();
+	await complete(sockets[3], await after, answer(4));
+	closeCopilotWebSocketSessions("session-d");
+	assert.equal(sockets[3].closed, true);
+});
+
+test("a replayed tool call continues the response only with the same arguments", async (t) => {
+	const { first } = mockTransport(t);
+	const fetch = copilotResponsesWebSocketFetch(base, "wire-model", 15_000, 0, "session-e");
+	const call = { type: "function_call", id: "fc_1", call_id: "call_1", name: "read", arguments: '{"path": "a"}' };
+	const callAnswer = (n: number) => [
+		JSON.stringify({ type: "response.output_item.done", output_index: 0, item: call }),
+		JSON.stringify({ type: "response.completed", response: { id: `resp_${n}`, status: "completed" } }),
+	];
+	const pending = fetch(endpoint, sessionRequest(firstInput));
+	const socket = await first;
+	socket.open();
+	await complete(socket, await pending, callAnswer(1));
+
+	// Pi serializes the arguments again without the space: the same call.
+	const same = [...firstInput, { ...call, arguments: '{"path":"a"}', status: "completed" }, toolResult];
+	await complete(socket, await startContinued(fetch(endpoint, sessionRequest(same)), socket), callAnswer(2));
+	assert.deepEqual(JSON.parse(socket.sent[1]).input, [toolResult]);
+
+	// An edited call no longer matches what Copilot holds.
+	const edited = [...same, { ...call, arguments: '{"path":"b"}' }, toolResult];
+	await complete(socket, await fetch(endpoint, sessionRequest(edited)), callAnswer(3));
+	assert.equal(JSON.parse(socket.sent[2]).previous_response_id, undefined);
+	assert.equal(JSON.parse(socket.sent[2]).input.length, edited.length);
+});
+
 test("an error frame keeps only its status, a bounded code and a bounded message", async (t) => {
 	const { first } = mockTransport(t);
 	const fetch = copilotResponsesWebSocketFetch(base, "wire-model");
@@ -367,3 +583,34 @@ test("the default idle timeout matches Pi's default of five minutes", async (t) 
 	t.mock.timers.tick(1);
 	await rejected;
 });
+
+test("a continued request that hits a rate limit reaches Pi without a retry", async (t) => {
+	const { first, sockets } = mockTransport(t);
+	const fetch = copilotResponsesWebSocketFetch(base, "wire-model", 15_000, 0, "session-f");
+	const pending = fetch(endpoint, sessionRequest(firstInput));
+	const socket = await first;
+	socket.open();
+	await complete(socket, await pending, answer(1));
+
+	const limited = fetch(endpoint, sessionRequest([...firstInput, ...replayed(1), toolResult]));
+	await setImmediate();
+	assert.equal(JSON.parse(socket.sent[1]).previous_response_id, "resp_1");
+	socket.message('{"type":"error","status":429,"error":{"code":"rate_limit_exceeded","message":"slow down"}}');
+	await assert.rejects(limited, /Copilot WebSocket returned an error \(429\): rate_limit_exceeded - slow down/);
+	assert.equal(sockets.length, 1);
+});
+
+for (const sessionId of [undefined, "session-g"]) {
+	test(`an abort right after the handshake opens never sends response.create (${sessionId ?? "no session"})`, async (t) => {
+		const { first } = mockTransport(t);
+		const controller = new AbortController();
+		const fetch = copilotResponsesWebSocketFetch(base, "wire-model", 15_000, 0, sessionId);
+		const pending = fetch(endpoint, { ...request, signal: controller.signal });
+		const socket = await first;
+		socket.addEventListener("open", () => controller.abort(), { once: true });
+		socket.open();
+		await assert.rejects(pending, { name: "AbortError" });
+		assert.deepEqual(socket.sent, []);
+		assert.equal(socket.closed, true);
+	});
+}

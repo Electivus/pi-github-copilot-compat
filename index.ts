@@ -5,6 +5,7 @@
 
 import { setTimeout as sleep } from "node:timers/promises";
 import {
+	registerSessionResourceCleanup,
 	type Api,
 	type AssistantMessageEventStream,
 	type Credential,
@@ -29,7 +30,7 @@ import type { ExtensionAPI, ExtensionContext, ExtensionVirtualModel } from "@ear
 import { createFusionRouter, FUSION_MODEL_ID, type FusionRouter, type Route } from "./fusion.ts";
 import { withinBodyLimit } from "./images.ts";
 import { type CopilotQuota, formatQuota, quotaFromHeaders, quotaFromStreamEvent, withHint } from "./quota.ts";
-import { copilotResponsesWebSocketFetch } from "./websocket.ts";
+import { closeCopilotWebSocketSessions, copilotResponsesWebSocketFetch } from "./websocket.ts";
 
 type CopilotApi = "openai-completions" | "openai-responses";
 
@@ -100,6 +101,8 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 	pi.registerVirtualModel(fusionModel(provider, fusion, limits));
+	// A `-ws` model keeps its socket between requests of a session. Pi closes it when the session ends.
+	registerSessionResourceCleanup(closeCopilotWebSocketSessions);
 	pi.on("session_compact", (_event, ctx) => fusion.compacted(ctx.sessionManager.getSessionId()));
 	pi.on("model_select", ({ model }, ctx) => {
 		if (model.provider !== id || model.id !== FUSION_MODEL_ID) fusion.forget(ctx.sessionManager.getSessionId());
@@ -186,6 +189,7 @@ export function createCopilotCompatProvider(fusion: FusionRouter = createFusionR
 				wireId,
 				options?.websocketConnectTimeoutMs,
 				options?.timeoutMs,
+				options?.sessionId,
 			),
 			maxRetries: 0,
 		};

@@ -92,6 +92,26 @@ When Copilot answers a `-ws` request with an `error` frame, the error Pi sees ha
 
 A `-ws` request fails when the socket sends no frame for the time in Pi's `timeoutMs`, which Pi sets from its HTTP idle timeout (five minutes by default; disabled sets no limit). The limit runs from the request to the first frame and again after each frame, so a long answer that keeps streaming is not cut. Pi retries that error. The handshake keeps its own limit, Pi's `websocketConnectTimeoutMs`. Shown offline on December 11, 2026 by the tests in `websocket.test.ts` and by the test above.
 
+### Connection reuse on WebSocket models
+
+Within a Pi session, a `-ws` model keeps its WebSocket open between requests, as Pi's own Codex WebSocket does. The code in `websocket.ts` shows these rules:
+
+- A request that continues the previous one sends only the items added since, with the previous response's ID as `previous_response_id`, on the same socket. It continues the previous request when its input starts with that request's input followed by the previous response's output as Pi sends it back, and nothing else in the request changed besides `max_output_tokens` and the initiator. Any other request sends its whole input.
+- If Copilot answers a continued request with an error before any output, the extension sends the whole input again on a new socket, and that session sends whole inputs from then on. An error with status 401, 403 or 429, or whose code or message names a rate limit, a quota or the context length, reaches Pi as it is, since the whole input would fail the same way.
+- The image trimming in [Images](#images) still sizes the whole transcript, not the part a continued request sends. It can leave out seen images while the continued requests are still small; the request after a trim no longer continues the previous one and sends its whole, trimmed input once.
+- A new socket opens when the handshake headers change, such as after a token refresh or for a Fusion session token, after a failed or aborted request, and for a request sent while another one of the session is still streaming. That one closes when it ends.
+- An idle socket closes after 5 minutes, a socket older than 45 minutes takes no new request, and Pi closes a session's socket when the session ends.
+
+A request without a session ID opens a socket and closes it after the response, as before. Offline tests with a made-up socket (`websocket.test.ts`, and `a session's next request on a WebSocket model sends only the new items on the same socket` in `test.ts`, against Pi 1.9.1) check these rules. Measured on a Copilot Business account (token-based billing, unlimited premium requests) on December 11, 2026, with Pi 1.9.0 and `gpt-5.3-codex-ws`, one run of `scripts/ws-continuation-probe.ts`:
+
+| Turn | Initiator | Sent | Whole request | Answer |
+| --- | --- | --- | --- | --- |
+| Asks for a tool call | user | whole input, 705 bytes | 678 bytes | the tool call |
+| Tool result | agent | 1 item with `previous_response_id`, 1,131 bytes | 8,985 bytes | the code from the tool result |
+| Next question | user | 1 item with `previous_response_id`, 1,150 bytes | 9,299 bytes | the name and code from both earlier turns |
+
+All three ran on one socket, with `store: false`. A `previous_response_id` that does not exist got an `error` frame with code `invalid_request_body` and the message `Previous response with id '…' not found.`, which the extension treats as a refused continuation. That account's `credits_used` did not change during the run, so the run does not show how Copilot bills the initiator of a request on a reused socket.
+
 ### Context size
 
 Every model defaults to the context size that Copilot's own catalog recommends for it, such as 200,000 tokens on Claude Opus 5.5 and 100,000 on Claude Haiku 5.5. The extension reads it from the first price tier's prompt limit in the catalog, at login and at each refresh.
