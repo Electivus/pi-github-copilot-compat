@@ -183,7 +183,8 @@ function signatureOf(url: string, headers: Headers): string {
 }
 
 // Pi replays a response's reasoning as the item it received, a message as its text under an ID it may shorten, and
-// a tool call under its call ID with arguments it serializes again. Each key holds only what survives that.
+// a tool call under its call ID with arguments it parses and serializes again. Each key holds only what survives that,
+// so an edited tool call or message no longer matches and the request goes out whole.
 function replayKey(item: unknown): string {
 	if (!isJsonObject(item)) return JSON.stringify(item);
 	switch (item.type) {
@@ -195,10 +196,20 @@ function replayKey(item: unknown): string {
 			return JSON.stringify(["message", item.role, text]);
 		}
 		case "function_call":
+			return JSON.stringify([item.type, item.call_id, item.name, reparsed(item.arguments)]);
 		case "custom_tool_call":
-			return JSON.stringify([item.type, item.call_id, item.name]);
+			return JSON.stringify([item.type, item.call_id, item.name, item.input]);
 		default:
 			return JSON.stringify(["other", item.type, item.id]);
+	}
+}
+
+function reparsed(value: unknown): unknown {
+	if (typeof value !== "string") return value;
+	try {
+		return JSON.parse(value);
+	} catch {
+		return value;
 	}
 }
 

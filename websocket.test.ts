@@ -486,3 +486,28 @@ test("a session opens a new socket for new handshake headers, a second request i
 	closeCopilotWebSocketSessions("session-d");
 	assert.equal(sockets[3].closed, true);
 });
+
+test("a replayed tool call continues the response only with the same arguments", async (t) => {
+	const { first } = mockTransport(t);
+	const fetch = copilotResponsesWebSocketFetch(base, "wire-model", 15_000, "session-e");
+	const call = { type: "function_call", id: "fc_1", call_id: "call_1", name: "read", arguments: '{"path": "a"}' };
+	const callAnswer = (n: number) => [
+		JSON.stringify({ type: "response.output_item.done", output_index: 0, item: call }),
+		JSON.stringify({ type: "response.completed", response: { id: `resp_${n}`, status: "completed" } }),
+	];
+	const pending = fetch(endpoint, sessionRequest(firstInput));
+	const socket = await first;
+	socket.open();
+	await complete(socket, await pending, callAnswer(1));
+
+	// Pi serializes the arguments again without the space: the same call.
+	const same = [...firstInput, { ...call, arguments: '{"path":"a"}', status: "completed" }, toolResult];
+	await complete(socket, await startContinued(fetch(endpoint, sessionRequest(same)), socket), callAnswer(2));
+	assert.deepEqual(JSON.parse(socket.sent[1]).input, [toolResult]);
+
+	// An edited call no longer matches what Copilot holds.
+	const edited = [...same, { ...call, arguments: '{"path":"b"}' }, toolResult];
+	await complete(socket, await fetch(endpoint, sessionRequest(edited)), callAnswer(3));
+	assert.equal(JSON.parse(socket.sent[2]).previous_response_id, undefined);
+	assert.equal(JSON.parse(socket.sent[2]).input.length, edited.length);
+});
