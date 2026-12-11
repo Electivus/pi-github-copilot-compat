@@ -33,10 +33,11 @@ export function quotaFromHeaders(headers: Readonly<Record<string, string>>): Cop
 	return undefined;
 }
 
-// Copilot sends `copilot_quota_snapshots` on the `response.completed` frame of the WebSocket.
+// Copilot sends `copilot_quota_snapshots` on the `response.completed` frame of the WebSocket. A Chat Completions chunk,
+// which has no `type`, is read the same way in case it carries them.
 export function quotaFromStreamEvent(data: unknown): CopilotQuota | undefined {
 	const event = record(data);
-	if (event?.type !== "response.completed") return undefined;
+	if (!event || (event.type !== undefined && event.type !== "response.completed")) return undefined;
 	const snapshots = record(event.copilot_quota_snapshots);
 	for (const kind of KINDS) {
 		const snapshot = record(snapshots?.[kind]);
@@ -88,6 +89,29 @@ function record(value: unknown): Record<string, unknown> | undefined {
 	return value !== null && typeof value === "object" && !Array.isArray(value)
 		? (value as Record<string, unknown>)
 		: undefined;
+}
+
+// Copilot bills each reply in nano AIU and lists the total in `copilot_usage.total_nano_aiu`: on the last chunk of a
+// Chat Completions reply and on the WebSocket's `response.completed` frame. An account with no fixed allowance, such as
+// Copilot Business billed by token, reports an unlimited allowance on every reply, so this total is what moves.
+export function nanoAiuFromStreamEvent(data: unknown): number | undefined {
+	const event = record(data);
+	if (!event || (event.type !== undefined && event.type !== "response.completed")) return undefined;
+	const usage = record(event.copilot_usage) ?? record(record(event.response)?.copilot_usage);
+	const total = usage?.total_nano_aiu;
+	return typeof total === "number" && Number.isSafeInteger(total) && total >= 0 ? total : undefined;
+}
+
+// The footer line: the allowance when Copilot reported one, then what this session's replies cost.
+export function formatStatus(quota: CopilotQuota | undefined, sessionNanoAiu: number): string | undefined {
+	const parts = quota ? [formatQuota(quota)] : [];
+	if (sessionNanoAiu > 0) parts.push(`${formatAiu(sessionNanoAiu)} AIU this session`);
+	return parts.length > 0 ? parts.join(" · ") : undefined;
+}
+
+function formatAiu(nanoAiu: number): string {
+	const aiu = nanoAiu / 1e9;
+	return aiu < 0.01 ? "<0.01" : aiu.toFixed(2);
 }
 
 // One line for Pi's footer, such as `Copilot 58% of 300 premium requests left · resets 2027-01-01`.

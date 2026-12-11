@@ -1,6 +1,6 @@
 {
 	"name": "pi-github-copilot-compat",
-	"version": "0.16.2",
+	"version": "0.17.0",
 	"private": true,
 	"description": "Pi extension: GitHub Copilot models over Chat Completions and Responses over WebSocket",
 	"type": "module",

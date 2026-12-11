@@ -11,7 +11,7 @@ import {
 } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import extension, { createCopilotCompatProvider, QUOTA_STATUS_KEY } from "./index.ts";
-import { formatQuota, hintForStatus, quotaFromHeaders, quotaFromStreamEvent, withHint } from "./quota.ts";
+import { formatQuota, formatStatus, hintForStatus, nanoAiuFromStreamEvent, quotaFromHeaders, quotaFromStreamEvent, withHint } from "./quota.ts";
 
 const claude = "claude-sonnet-4.6";
 const catalogHost = "api.business.githubcopilot.test";
@@ -66,6 +66,8 @@ test("the allowance comes from Copilot's quota header or the WebSocket's complet
 	assert.equal(quotaFromHeaders({}), undefined);
 	assert.equal(quotaFromStreamEvent({ ...frame, type: "response.output_text.delta" }), undefined);
 	assert.equal(quotaFromStreamEvent({ type: "response.completed" }), undefined);
+	const { type: _type, ...chunk } = frame;
+	assert.equal(formatQuota(quotaFromStreamEvent({ choices: [], ...chunk })!), "Copilot 7% of 1500 premium requests left");
 });
 
 // Pi retries, stops, or compacts from the error text alone, so a hint must not change any of those decisions.
@@ -168,4 +170,82 @@ test("the footer shows the allowance of this provider's replies and clears on an
 		"warning:Copilot 4% of 300 premium requests left",
 		undefined,
 	]);
+});
+
+// The frame Copilot sent on 2026-12-11 to a Copilot Business account billed by token, trimmed to the fields read here.
+const businessFrame = (totalNanoAiu: number) => ({
+	type: "response.completed",
+	response: { id: "resp_fake", status: "completed" },
+	copilot_quota_snapshots: {
+		premium_interactions: {
+			entitlement: "-1",
+			percent_remaining: 100,
+			quota_remaining: -1,
+			overage_permitted: true,
+			overage_count: 0,
+			reset_date: "2027-01-01T00:00:00Z",
+		},
+	},
+	copilot_usage: { total_nano_aiu: totalNanoAiu, token_details: [] },
+});
+
+test("an account without a fixed allowance sees what each session's replies cost move with every reply", () => {
+	assert.equal(nanoAiuFromStreamEvent(businessFrame(22_225_000)), 22_225_000);
+	// The last Chat Completions chunk lists copilot_usage next to usage, without a type.
+	assert.equal(nanoAiuFromStreamEvent({ choices: [], usage: {}, copilot_usage: { total_nano_aiu: 5 } }), 5);
+	assert.equal(nanoAiuFromStreamEvent({ type: "response.output_text.delta", copilot_usage: { total_nano_aiu: 5 } }), undefined);
+	assert.equal(nanoAiuFromStreamEvent({ copilot_usage: { total_nano_aiu: -1 } }), undefined);
+	assert.equal(formatStatus(undefined, 0), undefined);
+
+	const handlers = new Map<string, (event: unknown, ctx: unknown) => void>();
+	const pi = {
+		registerProvider() {},
+		registerVirtualModel() {},
+		on(name: string, handler: (event: unknown, ctx: unknown) => void) {
+			handlers.set(name, handler);
+		},
+	};
+	extension(pi as unknown as ExtensionAPI);
+	const statuses: (string | undefined)[] = [];
+	const ctx = (session: string) => ({
+		hasUI: true,
+		model: { provider: "github-copilot-compat" },
+		sessionManager: { getSessionId: () => session },
+		ui: { theme: { fg: (_color: string, text: string) => text }, setStatus: (_key: string, text?: string) => statuses.push(text) },
+	});
+	const reply = (data: unknown, session: string) =>
+		handlers.get("provider_stream_event")?.({ provider: "github-copilot-compat", data }, ctx(session));
+	reply(businessFrame(22_225_000), "a");
+	reply(businessFrame(1_500_000_000), "a");
+	reply({ choices: [], usage: {}, copilot_usage: { total_nano_aiu: 3_000_000 } }, "b");
+	reply({ type: "response.output_text.delta", delta: "ok" }, "a");
+	// Switching back to a session shows its own total before its next reply.
+	handlers.get("session_start")?.({ type: "session_start", reason: "resume" }, ctx("a"));
+	assert.deepEqual(statuses, [
+		"Copilot premium requests unlimited · 0.02 AIU this session",
+		"Copilot premium requests unlimited · 1.52 AIU this session",
+		"Copilot premium requests unlimited · <0.01 AIU this session",
+		"Copilot premium requests unlimited · 1.52 AIU this session",
+	]);
+});
+
+test("a session without a reported allowance or cost clears the line", () => {
+	const handlers = new Map<string, (event: unknown, ctx: unknown) => void>();
+	const pi = {
+		registerProvider() {},
+		registerVirtualModel() {},
+		on(name: string, handler: (event: unknown, ctx: unknown) => void) {
+			handlers.set(name, handler);
+		},
+	};
+	extension(pi as unknown as ExtensionAPI);
+	const statuses: (string | undefined)[] = [];
+	const ctx = {
+		hasUI: true,
+		model: { provider: "github-copilot-compat" },
+		sessionManager: { getSessionId: () => "new" },
+		ui: { theme: { fg: (_color: string, text: string) => text }, setStatus: (_key: string, text?: string) => statuses.push(text) },
+	};
+	handlers.get("session_start")?.({ type: "session_start", reason: "new" }, ctx);
+	assert.deepEqual(statuses, [undefined]);
 });
