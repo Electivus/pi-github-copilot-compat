@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.16.2]
+
+### Changed
+
+- Each `-ws` entry now declares a 30-minute prompt cache lifetime under short retention, up from 5 minutes, so Pi warms its cache every 27 minutes instead of every 4.5. Measured on a Copilot Business account on December 11, 2026, through Pi 1.9.1, on `gpt-6-luna-ws`, in two samples one interval each: a repeated 31,500-token prompt was read from the cache after 30 minutes and written again after 45. A session warmed with Pi's own options at 27, 54 and 81 minutes still read the whole prompt at 90 minutes, and one without warms wrote it again. See [Cache warming](README.md#cache-warming).
+
 ## [0.16.1]
 
 ### Fixed
