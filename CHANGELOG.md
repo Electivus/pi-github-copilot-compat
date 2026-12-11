@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.11.1]
+
+### Fixed
+
+- A `fusion` session now routes again five minutes before its session token expires, as VS Code does, so a long request that starts near the end of the 24 hours does not outlive the token. Until now it routed again only once the token had expired. A request that does not route, such as a compaction summary, keeps the old token until it expires. Shown by the test `a session routes again five minutes before its token expires, and the old token stays live until it expires`. See [Copilot Fusion](README.md#copilot-fusion).
+- The routing request sends `has_image` when any user message or tool result in the request has an image. Until now it looked only at the last user message. A session routed without an image routes again with `has_image` when a later request brings one, unless the model `/auto` returned says it reads images; if that routing request fails, the session keeps its model. Shown by the tests that start with `a turn that brings an image` and by `when the routing call for an image fails, the session keeps its route`.
+- When the credential's catalog does not allow the routed model, the extension now reads the endpoints of the model `/auto` returns and runs the session on the matching `-ws` or Chat Completions entry, as VS Code falls back to that model. Shown by the tests that start with `a pick the login's catalog does not list`, with made-up `/auto` answers. All three were checked offline against Pi 1.9.1, not on a live account, and whether `/auto` returns `supported_endpoints` and `capabilities` for every pick was not measured.
+
 ## [0.11.0]
 
 ### Changed
