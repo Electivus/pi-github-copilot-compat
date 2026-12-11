@@ -296,7 +296,9 @@ async function main() {
 
 	// 4. Optional billed requests: one short request per session token, on the model each route picked.
 	if (bill) {
+		// Attached first, so the requests that already ran stay in the report if a later one throws.
 		const runs: Json[] = [];
+		report.billed = runs;
 		const routeModel = (name: string) => {
 			const route = routes[name];
 			return isRecord(route) && typeof route.selectedModel === "string" ? route.selectedModel : undefined;
@@ -320,7 +322,11 @@ async function main() {
 				const result = await call(base, token, "/chat/completions", {
 					body: { model: model.id, messages: [{ role: "user", content: BILL_PROMPT }], stream: false },
 					headers,
-				});
+				}).catch((error: unknown) => (error instanceof Error ? error : new Error(String(error))));
+				if (result instanceof Error) {
+					runs.push({ route: name, model: model.id, path: "/chat/completions", at, error: result.message });
+					continue;
+				}
 				const body = isRecord(result.body) ? result.body : undefined;
 				runs.push({
 					route: name,
@@ -339,7 +345,6 @@ async function main() {
 				runs.push({ route: name, model: model.id, skipped: `provider cannot reach it (${transport})` });
 			}
 		}
-		report.billed = runs;
 	}
 
 	report.finishedAt = new Date().toISOString();
