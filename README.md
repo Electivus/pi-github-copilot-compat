@@ -102,7 +102,15 @@ Within a Pi session, a `-ws` model keeps its WebSocket open between requests, as
 - A new socket opens when the handshake headers change, such as after a token refresh or for a Fusion session token, after a failed or aborted request, and for a request sent while another one of the session is still streaming. That one closes when it ends.
 - An idle socket closes after 5 minutes, a socket older than 45 minutes takes no new request, and Pi closes a session's socket when the session ends.
 
-A request without a session ID opens a socket and closes it after the response, as before. Offline tests with a made-up socket (`websocket.test.ts`, and `a session's next request on a WebSocket model sends only the new items on the same socket` in `test.ts`, against Pi 1.9.1) check these rules. Whether Copilot accepts a continued request with `store: false`, and how it counts the initiator of a request on a reused socket, was not yet checked on a live account.
+A request without a session ID opens a socket and closes it after the response, as before. Offline tests with a made-up socket (`websocket.test.ts`, and `a session's next request on a WebSocket model sends only the new items on the same socket` in `test.ts`, against Pi 1.9.1) check these rules. Measured on a Copilot Business account (token-based billing, unlimited premium requests) on December 11, 2026, with Pi 1.9.0 and `gpt-5.3-codex-ws`, one run of `scripts/ws-continuation-probe.ts`:
+
+| Turn | Initiator | Sent | Whole request | Answer |
+| --- | --- | --- | --- | --- |
+| Asks for a tool call | user | whole input, 705 bytes | 678 bytes | the tool call |
+| Tool result | agent | 1 item with `previous_response_id`, 1,131 bytes | 8,985 bytes | the code from the tool result |
+| Next question | user | 1 item with `previous_response_id`, 1,150 bytes | 9,299 bytes | the name and code from both earlier turns |
+
+All three ran on one socket, with `store: false`. A `previous_response_id` that does not exist got an `error` frame with code `invalid_request_body` and the message `Previous response with id '…' not found.`, which the extension treats as a refused continuation. That account's `credits_used` did not change during the run, so the run does not show how Copilot bills the initiator of a request on a reused socket.
 
 ### Context size
 
