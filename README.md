@@ -86,6 +86,12 @@ Measured over the WebSocket on `gpt-6-luna-ws` in December 2026, one run each:
 | Output tokens for the same prompt at `xhigh` | 35,599 | 36,686 |
 | Cache read after a change from `high` to `low`, on a 43,000-token prompt | 42,919 tokens | 0 tokens |
 
+### Errors and timeouts on WebSocket models
+
+When Copilot answers a `-ws` request with an `error` frame, the error Pi sees has the frame's status, its `error.code` (or `error.type`) and its `error.message`, each cut to a fixed length. No other field of the frame reaches the error. Pi reads that text to decide what to do: a context overflow such as `context_length_exceeded` starts a compaction, and a 429 rate limit is retried. Shown offline against Pi 1.9.1 by the test `a WebSocket error frame reaches Pi with the code and message that decide compaction or retry`, with made-up frames in the shape of OpenAI's Responses WebSocket; not checked against an error from a live account.
+
+A `-ws` request fails when the socket sends no frame for the time in Pi's `timeoutMs`, which Pi sets from its HTTP idle timeout (five minutes by default; disabled sets no limit). The limit runs from the request to the first frame and again after each frame, so a long answer that keeps streaming is not cut. Pi retries that error. The handshake keeps its own limit, Pi's `websocketConnectTimeoutMs`. Shown by the tests in `websocket.test.ts` and by the test above.
+
 ### Context size
 
 Every model defaults to the context size that Copilot's own catalog recommends for it, such as 200,000 tokens on Claude Opus 5.5 and 100,000 on Claude Haiku 5.5. The extension reads it from the first price tier's prompt limit in the catalog, at login and at each refresh.

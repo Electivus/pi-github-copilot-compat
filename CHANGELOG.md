@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.11.1]
+
+### Fixed
+
+- A `-ws` model's `error` frame now reaches Pi as an error with the frame's status, code and message, each cut to a fixed length. Until now every such frame became `Copilot WebSocket returned a protocol error`, so Pi neither compacted on a context overflow nor retried a rate limit. Other fields of the frame stay out of the error. Checked offline against Pi 1.9.1 with made-up frames, where Pi's `isContextOverflow` recognizes a `context_length_exceeded` frame and `isRetryableAssistantError` a 429; not checked on a live account. See [Errors and timeouts on WebSocket models](README.md#errors-and-timeouts-on-websocket-models).
+
+### Added
+
+- A `-ws` request fails with `Copilot WebSocket idle timeout` when the socket sends no frame for Pi's `timeoutMs`, which Pi sets from its HTTP idle timeout (five minutes by default). Until now only the handshake had a limit, and a silent open socket left the turn waiting. Pi retries the error. Shown by offline tests against Pi 1.9.1.
+
 ## [0.11.0]
 
 ### Changed

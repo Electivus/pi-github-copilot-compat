@@ -4,6 +4,8 @@ import {
 	type Context,
 	createModels,
 	InMemoryCredentialStore,
+	isContextOverflow,
+	isRetryableAssistantError,
 	ModelsError,
 	type OAuthCredential,
 } from "@earendil-works/pi-ai";
@@ -694,6 +696,75 @@ test("a WebSocket model sends its wire ID, streams tools, and never uses HTTP", 
 	assert.equal(sent, 2);
 	assert.equal(connected, 2);
 	assert.equal(fetch.mock.callCount(), 0);
+});
+
+test("a WebSocket error frame reaches Pi with the code and message that decide compaction or retry", async (t) => {
+	const { provider, credentials, models } = setup();
+	await credentials.modify(provider.id, async () =>
+		fakeCredential({
+			availableModelIds: [websocketOnly],
+			chatCompletionsModelIds: [],
+			webSocketModelIds: [websocketOnly],
+		}),
+	);
+	const [model] = await models.getAvailable(provider.id);
+	let reply: object | undefined;
+	class FixtureSocket extends EventTarget {
+		constructor() {
+			super();
+			queueMicrotask(() => this.dispatchEvent(new Event("open")));
+		}
+
+		send() {
+			const frame = reply;
+			// An empty reply leaves the socket open and silent.
+			if (frame) queueMicrotask(() => this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(frame) })));
+		}
+
+		close() {}
+	}
+	const nativeSocket = globalThis.WebSocket;
+	Object.defineProperty(globalThis, "WebSocket", { value: FixtureSocket });
+	t.after(() => Object.defineProperty(globalThis, "WebSocket", { value: nativeSocket }));
+	const fetch: typeof globalThis.fetch = () => Promise.reject(new Error("Unexpected HTTPS request"));
+	const signal = AbortSignal.timeout(5_000);
+	const context: Context = { messages: [{ role: "user", content: "Hello", timestamp: 0 }] };
+
+	// The shape that OpenAI's Responses WebSocket sends, with a field that must stay out of the error text.
+	reply = {
+		type: "error",
+		status: 400,
+		error: {
+			type: "invalid_request_error",
+			code: "context_length_exceeded",
+			message: "Your input exceeds the context window of this model. Please adjust your input and try again.",
+			param: "input",
+		},
+		private: "not for the error text",
+	};
+	const overflow = await models.completeSimple(model, context, { fetch, signal, maxRetries: 0 });
+	assert.equal(overflow.stopReason, "error");
+	assert.match(overflow.errorMessage ?? "", /\(400\): context_length_exceeded - Your input exceeds the context window/);
+	assert.doesNotMatch(overflow.errorMessage ?? "", /not for the error text|"param"/);
+	assert.equal(isContextOverflow(overflow, model.contextWindow), true);
+	assert.equal(isRetryableAssistantError(overflow), false);
+
+	reply = {
+		type: "error",
+		status: 429,
+		error: { type: "rate_limit_error", code: "rate_limit_exceeded", message: "Rate limit reached. Retry shortly." },
+	};
+	const limited = await models.completeSimple(model, context, { fetch, signal, maxRetries: 0 });
+	assert.equal(limited.stopReason, "error");
+	assert.equal(isContextOverflow(limited, model.contextWindow), false);
+	assert.equal(isRetryableAssistantError(limited), true);
+
+	// Pi passes its HTTP idle timeout as `timeoutMs`. A silent socket ends with an error Pi retries.
+	reply = undefined;
+	const silent = await models.completeSimple(model, context, { fetch, signal, maxRetries: 0, timeoutMs: 20 });
+	assert.equal(silent.stopReason, "error");
+	assert.match(silent.errorMessage ?? "", /Copilot WebSocket idle timeout: no frame for 20ms/);
+	assert.equal(isRetryableAssistantError(silent), true);
 });
 
 test("a WebSocket model sends a thinking level change as configuration_update items", async (t) => {
