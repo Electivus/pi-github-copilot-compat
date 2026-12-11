@@ -185,6 +185,36 @@ So long retention costs more per write and pays off when a session has pauses ov
 
 Converted Claude models also declare these two lifetimes, which makes them eligible for Pi's cache warming under any retention. Pi's `cacheWarming` setting is `"idle"` by default, so warming is on unless you turn it off. Each warm repeats the last request with a one-token output cap; when measured, that request read the whole prompt from the cache, so it is billed at the cache-read price plus one output token.
 
+### Cache warming
+
+Pi warms a prompt cache only on a model that declares how long the cache lasts. Pi's built-in catalog declares no lifetime for Copilot's GPT models, so this extension declares one on every `-ws` entry:
+
+| Entry | Short retention (default) | Long retention |
+| --- | --- | --- |
+| Claude on Chat Completions | 5 minutes | 1 hour |
+| `-ws` (Responses over WebSocket) | 5 minutes | none |
+| Gemini and other models Copilot serves on Chat Completions | none | none |
+
+The five minutes on `-ws` entries are the low end of [OpenAI's prompt caching guide](https://developers.openai.com/api/docs/guides/prompt-caching), which says an in-memory entry typically stays for around 5 to 10 minutes of inactivity. Pi sends the next warm at 90% of the lifetime, so if Copilot dropped the entry sooner, a warm would write the prompt again at the cache write price instead of reading it.
+
+Measured on a Copilot Business account on December 11, 2026, on `gpt-6-luna-ws` through Pi 1.8.0 and this extension before 0.14.0, with short retention, one run per interval. Each run sent a 31,500-token prompt, then the same prompt on a new WebSocket with the same session ID and no `previous_response_id`, as a warm goes out now:
+
+| Second request after | Cache read | Cache write |
+| --- | --- | --- |
+| 15 s | 31,525 | 0 |
+| 270 s | 31,525 | 0 |
+| 330 s | 31,524 | 0 |
+| 600 s | 31,525 | 0 |
+| 270 s, sent with Pi's warm options | 31,526 | 0 |
+
+The warm returned 5 output tokens. The entry lasted at least 600 seconds without a warm, so this run does not show whether a warm extends it, nor where it expires.
+
+With long retention, Pi asks the Responses API for `prompt_cache_retention: "24h"`. OpenAI's guide says such an entry typically stays for around 30 minutes and up to 24 hours. Nothing measured says how Copilot treats that field, so the `-ws` entries declare no lifetime for long retention and Pi does not warm them under it.
+
+A warm on a `-ws` entry repeats the last request whole, on a WebSocket of its own that closes after it, with the same `prompt_cache_key` and no `previous_response_id`. It never becomes the session's [continuation](#connection-reuse-on-websocket-models), so the next real request still sends only its new items on the session's socket. Pi raises the warm's one-token output cap to 16, the Responses API's minimum, so a warm can bill up to 16 output tokens. The offline test `a WebSocket model declares a five-minute cache, and Pi's warm leaves the session's continuation alone` in `test.ts` checks this against Pi 1.9.1 with a fake socket.
+
+Pi decides when to warm, and only when it expects to save at least USD 0.05, by its own estimate. Pi does not warm the requests of `fusion` or `fusion-high`, because Pi warms only requests on the model the session selected, and Fusion routes each one to another model. Set `"cacheWarming": "off"` in Pi's global settings to turn warming off.
+
 ### Allowance and error hints
 
 Copilot reports the account's premium request allowance with each reply: in an `x-quota-snapshot-*` header on Chat Completions, and in `copilot_quota_snapshots` on the WebSocket's `response.completed` frame. VS Code reads both. Usage extensions for Pi look only at the native `github-copilot` provider, so this extension shows the allowance itself, in Pi's footer, while a model of this provider is selected:

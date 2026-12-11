@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.16.0]
+
+### Added
+
+- Every `-ws` entry declares a five-minute prompt cache lifetime under short retention, so Pi's cache warming can keep its cache. Until now only Claude on Chat Completions declared one. Long retention declares none. See [Cache warming](README.md#cache-warming).
+- A warm, or any request Pi sends with `disableContinuation`, goes whole on a WebSocket of its own and leaves the session's socket and continuation as they were. Shown offline against Pi 1.9.1 by the test `a WebSocket model declares a five-minute cache, and Pi's warm leaves the session's continuation alone`.
+- The five minutes are a floor. Measured on a Copilot Business account on December 11, 2026, on `gpt-6-luna-ws` through Pi 1.8.0, one run per interval: a repeated 31,500-token prompt sent on a new socket read the whole prompt from the cache after 15, 270, 330 and 600 seconds, and so did a warm sent with Pi's own options at 270 seconds. Where the entry expires was not measured.
+
 ## [0.15.0]
 
 ### Added
