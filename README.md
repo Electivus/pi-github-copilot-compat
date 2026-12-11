@@ -187,13 +187,15 @@ Converted Claude models also declare these two lifetimes, which makes them eligi
 
 ### Allowance and error hints
 
-Copilot reports the account's premium request allowance with each reply: in an `x-quota-snapshot-*` header on Chat Completions, and in `copilot_quota_snapshots` on the WebSocket's `response.completed` frame. VS Code reads both. Usage extensions for Pi look only at the native `github-copilot` provider, so this extension shows the allowance itself, in Pi's footer, while a model of this provider is selected:
+Copilot reports the account's premium request allowance with each reply: in an `x-quota-snapshot-*` header on Chat Completions, and in `copilot_quota_snapshots` on the WebSocket's `response.completed` frame. VS Code reads both. Each reply also lists what it cost in `copilot_usage.total_nano_aiu`. Usage extensions for Pi look only at the native `github-copilot` provider, so this extension shows both itself, in Pi's footer, while a model of this provider is selected, and updates the line with each reply:
 
 ```
-Copilot 58.3% of 300 premium requests left · resets 2027-01-01
+Copilot 58.3% of 300 premium requests left · resets 2027-01-01 · 1.52 AIU this session
 ```
 
-The line turns to the warning color at 10% or less, and clears when you select another provider's model. A reply without a valid snapshot leaves the last line as it was. The code reads the header and frame formats that VS Code's Copilot Chat parses; the tests check them with made-up values, and the line has not been checked against a live account.
+The cost is the sum of `total_nano_aiu` over the session's replies, in AIU (10^9 nano AIU), and starts at zero in each session. The line turns to the warning color at 10% or less, and clears when you select another provider's model. A reply without a valid snapshot keeps the last allowance.
+
+An account without a fixed allowance never moves the first part. Measured on December 11, 2026, directly against the API with Pi's credential on a Copilot Business account billed by token: the WebSocket's `response.completed` frame carried `copilot_quota_snapshots` with `entitlement: "-1"` and `percent_remaining: 100` and a `copilot_usage.total_nano_aiu` of 22225000 for a short reply, and two Chat Completions replies on `gemini-4-neon` carried no `x-quota-snapshot-*` header. On such an account the line reads `Copilot premium requests unlimited · 0.02 AIU this session`, and only the cost moves. The footer itself is checked offline against Pi 1.9.1 by the tests in `quota.test.ts`, with that frame.
 
 When a Chat Completions request fails with HTTP 401, 402, 403 or 429, the error message gets one more line that says what to do, such as signing in again or waiting for the monthly reset. Pi decides whether to retry or compact from the error text, so a test checks that the hint changes neither decision for any status. The WebSocket answers no HTTP status after its handshake, so its errors get no hint.
 

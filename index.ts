@@ -29,7 +29,14 @@ import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
 import type { ExtensionAPI, ExtensionContext, ExtensionVirtualModel } from "@earendil-works/pi-coding-agent";
 import { createFusionRouter, FUSION_EFFORTS, type FusionEffort, type FusionRouter, type Route } from "./fusion.ts";
 import { withinBodyLimit } from "./images.ts";
-import { type CopilotQuota, formatQuota, quotaFromHeaders, quotaFromStreamEvent, withHint } from "./quota.ts";
+import {
+	type CopilotQuota,
+	formatStatus,
+	nanoAiuFromStreamEvent,
+	quotaFromHeaders,
+	quotaFromStreamEvent,
+	withHint,
+} from "./quota.ts";
 import { closeCopilotWebSocketSessions, copilotResponsesWebSocketFetch } from "./websocket.ts";
 
 type CopilotApi = "openai-completions" | "openai-responses";
@@ -118,17 +125,34 @@ export default function (pi: ExtensionAPI) {
 		}
 		if (model.provider !== id && ctx.hasUI) ctx.ui.setStatus(QUOTA_STATUS_KEY, undefined);
 	});
-	// Usage extensions for Copilot look for the native provider's ID, so this provider shows its own allowance.
-	const showQuota = (quota: CopilotQuota | undefined, ctx: ExtensionContext) => {
-		if (!quota || !ctx.hasUI) return;
-		const low = quota.entitlement !== -1 && quota.percentRemaining <= 10;
-		ctx.ui.setStatus(QUOTA_STATUS_KEY, ctx.ui.theme.fg(low ? "warning" : "dim", formatQuota(quota)));
+	// Usage extensions for Copilot look for the native provider's ID, so this provider shows its own allowance and
+	// what each session's replies cost. Each reply updates the line.
+	let quota: CopilotQuota | undefined;
+	const spent = new Map<string, number>();
+	const render = (ctx: ExtensionContext) => {
+		if (!ctx.hasUI) return;
+		const text = formatStatus(quota, spent.get(ctx.sessionManager.getSessionId()) ?? 0);
+		if (text === undefined) return;
+		const low = quota !== undefined && quota.entitlement !== -1 && quota.percentRemaining <= 10;
+		ctx.ui.setStatus(QUOTA_STATUS_KEY, ctx.ui.theme.fg(low ? "warning" : "dim", text));
 	};
 	pi.on("after_provider_response", ({ headers }, ctx) => {
-		if (ctx.model?.provider === id) showQuota(quotaFromHeaders(headers), ctx);
+		const snapshot = ctx.model?.provider === id ? quotaFromHeaders(headers) : undefined;
+		if (snapshot === undefined) return;
+		quota = snapshot;
+		render(ctx);
 	});
 	pi.on("provider_stream_event", ({ provider, data }, ctx) => {
-		if (provider === id) showQuota(quotaFromStreamEvent(data), ctx);
+		if (provider !== id) return;
+		const snapshot = quotaFromStreamEvent(data);
+		const nanoAiu = nanoAiuFromStreamEvent(data);
+		if (snapshot === undefined && nanoAiu === undefined) return;
+		quota = snapshot ?? quota;
+		if (nanoAiu !== undefined) {
+			const sessionId = ctx.sessionManager.getSessionId();
+			spent.set(sessionId, (spent.get(sessionId) ?? 0) + nanoAiu);
+		}
+		render(ctx);
 	});
 }
 
