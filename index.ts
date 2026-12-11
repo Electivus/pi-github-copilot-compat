@@ -26,8 +26,10 @@ import {
 import { calculateCost, lazyStream, openAICompletionsApi, openAIResponsesApi } from "@earendil-works/pi-ai/compat";
 import { clampThinkingLevel, createProvider, hasApi } from "@earendil-works/pi-ai/models";
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
-import type { ExtensionAPI, ExtensionVirtualModel } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, ExtensionVirtualModel } from "@earendil-works/pi-coding-agent";
 import { createFusionRouter, FUSION_MODEL_ID, type FusionRouter, type Route } from "./fusion.ts";
+import { withinBodyLimit } from "./images.ts";
+import { type CopilotQuota, formatQuota, quotaFromHeaders, quotaFromStreamEvent, withHint } from "./quota.ts";
 import { closeCopilotWebSocketSessions, copilotResponsesWebSocketFetch } from "./websocket.ts";
 
 type CopilotApi = "openai-completions" | "openai-responses";
@@ -40,12 +42,20 @@ type CatalogRoutes = {
 	contextWindows: ContextWindows;
 	maxOutputTokens: Record<string, number>;
 	tokenPrices: Record<string, ModelCost>;
+	imageLimits: ImageLimits;
 };
 
-type CatalogLimits = Pick<CatalogRoutes, "contextWindows" | "maxOutputTokens" | "tokenPrices">;
+type CatalogLimits = Pick<CatalogRoutes, "contextWindows" | "maxOutputTokens" | "tokenPrices" | "imageLimits">;
+
+// Per Copilot model ID, the catalog's `capabilities.limits.vision`: the largest image in bytes and the most images
+// in one prompt.
+type ImageLimits = Record<string, { maxBytes?: number; maxImages?: number }>;
 
 // Per Copilot model ID: the full prompt budget, and the size Copilot recommends when that is smaller.
 type ContextWindows = Record<string, { full: number; recommended?: number }>;
+
+// Pi's resize default when a model sets no `inputLimits.images.resize.maxBytes`: 4.5 MiB of base64.
+const PI_IMAGE_MAX_BYTES = 4_718_592;
 
 // Pi's `rank` is one scale across providers. 1 puts an entry below similar matches that leave it unset.
 const LONG_CONTEXT_RANK = 1;
@@ -56,6 +66,8 @@ const NO_FUSION_MODEL =
 	"Copilot Fusion needs a Copilot model this provider can reach, and this login allows none. Pick another model.";
 
 const id = "github-copilot-compat";
+// The footer slot that shows the Copilot allowance.
+export const QUOTA_STATUS_KEY = "copilot-quota";
 const name = "GitHub Copilot (Chat Completions / WebSocket)";
 
 type FusionLimits = Pick<Model<Api>, "contextWindow" | "maxTokens">;
@@ -94,6 +106,19 @@ export default function (pi: ExtensionAPI) {
 	pi.on("session_compact", (_event, ctx) => fusion.compacted(ctx.sessionManager.getSessionId()));
 	pi.on("model_select", ({ model }, ctx) => {
 		if (model.provider !== id || model.id !== FUSION_MODEL_ID) fusion.forget(ctx.sessionManager.getSessionId());
+		if (model.provider !== id && ctx.hasUI) ctx.ui.setStatus(QUOTA_STATUS_KEY, undefined);
+	});
+	// Usage extensions for Copilot look for the native provider's ID, so this provider shows its own allowance.
+	const showQuota = (quota: CopilotQuota | undefined, ctx: ExtensionContext) => {
+		if (!quota || !ctx.hasUI) return;
+		const low = quota.entitlement !== -1 && quota.percentRemaining <= 10;
+		ctx.ui.setStatus(QUOTA_STATUS_KEY, ctx.ui.theme.fg(low ? "warning" : "dim", formatQuota(quota)));
+	};
+	pi.on("after_provider_response", ({ headers }, ctx) => {
+		if (ctx.model?.provider === id) showQuota(quotaFromHeaders(headers), ctx);
+	});
+	pi.on("provider_stream_event", ({ provider, data }, ctx) => {
+		if (provider === id) showQuota(quotaFromStreamEvent(data), ctx);
 	});
 }
 
@@ -163,6 +188,7 @@ export function createCopilotCompatProvider(fusion: FusionRouter = createFusionR
 				model.baseUrl,
 				wireId,
 				options?.websocketConnectTimeoutMs,
+				options?.timeoutMs,
 				options?.sessionId,
 			),
 			maxRetries: 0,
@@ -229,27 +255,41 @@ export function createCopilotCompatProvider(fusion: FusionRouter = createFusionR
 		},
 		api: {
 			"openai-completions": {
-				stream: (model, context, options) => {
+				stream: (model, transcript, options) => {
+					const context = withinBodyLimit(transcript);
 					const request = forRequest(model);
 					// The provider map types this entry for any API, but it only ever receives Chat Completions options.
 					const sent: OpenAICompletionsOptions = completionsOptions(model, context, options);
 					sent.reasoningEffort = acceptedLevel(request, sent.reasoningEffort);
-					return withOneHourCacheWrites(request, sent, (counted) => completions.stream(request, context, counted));
+					return withErrorHints(request, sent, (hinted) =>
+						withOneHourCacheWrites(request, hinted, (counted) => completions.stream(request, context, counted)),
+					);
 				},
-				streamSimple: (model, context, options) => {
+				streamSimple: (model, transcript, options) => {
+					const context = withinBodyLimit(transcript);
 					const request = forRequest(model);
 					const sent = {
 						...completionsOptions(model, context, options),
 						reasoning: acceptedLevel(request, options?.reasoning),
 					};
-					return withOneHourCacheWrites(request, sent, (counted) => completions.streamSimple(request, context, counted));
+					return withErrorHints(request, sent, (hinted) =>
+						withOneHourCacheWrites(request, hinted, (counted) => completions.streamSimple(request, context, counted)),
+					);
 				},
 			},
 			"openai-responses": {
-				stream: (model, context, options) =>
-					responses.stream(model, context, webSocketOptions(model, context, options)),
-				streamSimple: (model, context, options) =>
-					responses.streamSimple(model, context, webSocketOptions(model, context, options)),
+				stream: (model, transcript, options) => {
+					const context = withinBodyLimit(transcript);
+					return withErrorHints(model, webSocketOptions(model, context, options), (hinted) =>
+						responses.stream(model, context, hinted),
+					);
+				},
+				streamSimple: (model, transcript, options) => {
+					const context = withinBodyLimit(transcript);
+					return withErrorHints(model, webSocketOptions(model, context, options), (hinted) =>
+						responses.streamSimple(model, context, hinted),
+					);
+				},
 			},
 		},
 	});
@@ -336,6 +376,7 @@ function exposedModels(catalog: readonly Model<Api>[], limits: CatalogLimits): M
 			...builtin,
 			maxTokens: limits.maxOutputTokens[builtin.id] ?? builtin.maxTokens,
 			cost: limits.tokenPrices[builtin.id] ?? builtin.cost,
+			inputLimits: withImageLimits(builtin, limits.imageLimits[builtin.id]),
 		};
 		const variants: Model<CopilotApi>[] = [chatCompletionsModel(model)];
 		if (hasApi(model, "openai-responses")) {
@@ -479,6 +520,33 @@ function withOneHourCacheWrites<T extends StreamOptions>(
 	return lazyStream(model, async () => counted(), undefined, options.signal);
 }
 
+// A failed request's message gets a hint for the last HTTP status Copilot answered, such as a 402 when the premium
+// requests are used up. The WebSocket answers no HTTP status after its handshake, so its errors get none.
+function withErrorHints<T extends StreamOptions>(
+	model: Model<Api>,
+	options: T,
+	start: (options: T) => AssistantMessageEventStream,
+): AssistantMessageEventStream {
+	let status: number | undefined;
+	const observe = options.onResponse;
+	const source = start({
+		...options,
+		onResponse: (response, responseModel) => {
+			status = response.status;
+			return observe?.(response, responseModel);
+		},
+	});
+	async function* hinted() {
+		for await (const event of source) {
+			if (event.type === "error" && event.reason === "error" && event.error.errorMessage) {
+				event.error.errorMessage = withHint(event.error.errorMessage, status);
+			}
+			yield event;
+		}
+	}
+	return lazyStream(model, async () => hinted(), undefined, options.signal);
+}
+
 function oneHourCacheWrites(copilotUsage: unknown): number | undefined {
 	const details = asRecord(copilotUsage)?.token_details;
 	if (!Array.isArray(details)) return undefined;
@@ -602,6 +670,7 @@ function noCatalogRoutes(): CatalogRoutes {
 		contextWindows: {},
 		maxOutputTokens: {},
 		tokenPrices: {},
+		imageLimits: {},
 	};
 }
 
@@ -638,6 +707,7 @@ function readCatalogRoutes(
 	const windows = new Map<string, ContextWindows[string]>();
 	const outputs = new Map<string, number>();
 	const prices = new Map<string, ModelCost>();
+	const images = new Map<string, ImageLimits[string]>();
 	const available = new Set(stringList(availableModelIds));
 	const now = Date.now();
 	for (const raw of Array.isArray(data) ? data : []) {
@@ -653,6 +723,7 @@ function readCatalogRoutes(
 			windows.delete(item.id);
 			outputs.delete(item.id);
 			prices.delete(item.id);
+			images.delete(item.id);
 		} else if (available.has(item.id)) {
 			const endpoints = stringList(item.supported_endpoints);
 			// VS Code never calls a model that lists /responses on Chat Completions. `mai-code-2` and
@@ -669,6 +740,8 @@ function readCatalogRoutes(
 			if (output !== undefined) outputs.set(item.id, output);
 			const cost = readTokenPrices(asRecord(item.billing), now, builtinCosts.get(item.id));
 			if (cost) prices.set(item.id, cost);
+			const vision = readVisionLimits(item);
+			if (vision) images.set(item.id, vision);
 		}
 	}
 	return {
@@ -678,6 +751,41 @@ function readCatalogRoutes(
 		contextWindows: Object.fromEntries(windows),
 		maxOutputTokens: Object.fromEntries(outputs),
 		tokenPrices: Object.fromEntries(prices),
+		imageLimits: Object.fromEntries(images),
+	};
+}
+
+function readVisionLimits(item: Record<string, unknown>): ImageLimits[string] | undefined {
+	return storedImageLimits(asRecord(asRecord(item.capabilities)?.limits)?.vision, "max_prompt_image_size", "max_prompt_images");
+}
+
+function storedImageLimits(value: unknown, bytesKey: string, countKey: string): ImageLimits[string] | undefined {
+	const vision = asRecord(value);
+	const maxBytes = positive(vision?.[bytesKey]);
+	const maxImages = positive(vision?.[countKey]);
+	if (maxBytes === undefined && maxImages === undefined) return undefined;
+	return {
+		...(maxBytes === undefined ? {} : { maxBytes: Math.floor(maxBytes) }),
+		...(maxImages === undefined ? {} : { maxImages: Math.floor(maxImages) }),
+	};
+}
+
+// Pi resizes an image before it enters the session until its base64 fits `resize.maxBytes`. Copilot's limit is in
+// bytes without saying whether it counts the file or its base64, so the base64 gets the smaller of the two limits,
+// which holds under either reading. Pi 1.9.1 reads `maxPerMessage` into the model but does not act on it yet.
+function withImageLimits(model: Model<Api>, limits: ImageLimits[string] | undefined): Model<Api>["inputLimits"] {
+	if (!limits || !model.input.includes("image")) return model.inputLimits;
+	const images = model.inputLimits?.images;
+	const resize = images?.resize;
+	return {
+		...model.inputLimits,
+		images: {
+			...images,
+			...(limits.maxBytes === undefined
+				? {}
+				: { resize: { ...resize, maxBytes: Math.min(resize?.maxBytes ?? PI_IMAGE_MAX_BYTES, limits.maxBytes) } }),
+			...(limits.maxImages === undefined ? {} : { maxPerMessage: limits.maxImages }),
+		},
 	};
 }
 
@@ -763,7 +871,7 @@ function readTokenPrices(
 
 function catalogLimitsOf(credential: unknown): CatalogLimits {
 	const stored = asRecord(credential);
-	const limits: CatalogLimits = { contextWindows: {}, maxOutputTokens: {}, tokenPrices: {} };
+	const limits: CatalogLimits = { contextWindows: {}, maxOutputTokens: {}, tokenPrices: {}, imageLimits: {} };
 	for (const [modelId, value] of Object.entries(asRecord(stored?.contextWindows) ?? {})) {
 		const window = asRecord(value);
 		const full = positive(window?.full);
@@ -778,6 +886,10 @@ function catalogLimitsOf(credential: unknown): CatalogLimits {
 	for (const [modelId, value] of Object.entries(asRecord(stored?.tokenPrices) ?? {})) {
 		const cost = storedCost(value);
 		if (cost) limits.tokenPrices[modelId] = cost;
+	}
+	for (const [modelId, value] of Object.entries(asRecord(stored?.imageLimits) ?? {})) {
+		const images = storedImageLimits(value, "maxBytes", "maxImages");
+		if (images) limits.imageLimits[modelId] = images;
 	}
 	return limits;
 }

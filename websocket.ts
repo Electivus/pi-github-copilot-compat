@@ -18,6 +18,13 @@ const HTTP_ONLY_HEADERS = new Set([
 	"upgrade",
 ]);
 
+// Pi's own default for `timeoutMs`, which its HTTP transports use as the idle limit on a response body.
+const DEFAULT_IDLE_TIMEOUT_MS = 300_000;
+// Pi passes this, the largest delay setTimeout takes, when its HTTP idle timeout is disabled.
+const MAX_TIMER_MS = 2_147_483_647;
+const MAX_ERROR_CODE_LENGTH = 100;
+const MAX_ERROR_MESSAGE_LENGTH = 1_000;
+
 // Headers that change on every request. A reused socket keeps the ones of its handshake, and the frame carries the
 // initiator, so none of them decides whether a socket can be reused.
 const PER_REQUEST_HEADERS = new Set(["x-request-id", "x-agent-task-id", "x-interaction-id", "x-initiator"]);
@@ -67,6 +74,7 @@ export function copilotResponsesWebSocketFetch(
 	baseUrl: string,
 	wireModelId: string,
 	connectTimeoutMs = 15_000,
+	idleTimeoutMs = DEFAULT_IDLE_TIMEOUT_MS,
 	sessionId?: string,
 ): typeof globalThis.fetch {
 	const base = URL.parse(baseUrl);
@@ -123,7 +131,7 @@ export function copilotResponsesWebSocketFetch(
 
 		if (sessionId === undefined) {
 			const socket = await connect(socketUrl, headers, signal, connectTimeoutMs);
-			return exchange(socket, frame, signal, false, () => socket.close());
+			return exchange(socket, frame, signal, idleTimeoutMs, false, () => socket.close());
 		}
 
 		const items = Array.isArray(body.input) ? body.input.map((item: unknown) => JSON.stringify(item)) : undefined;
@@ -146,25 +154,48 @@ export function copilotResponsesWebSocketFetch(
 			if (delta && previous) {
 				const continued = JSON.stringify({ ...body, input: delta, previous_response_id: previous.responseId });
 				try {
-					return await exchange(reused.socket, continued, signal, true, remember(reused));
+					return await exchange(reused.socket, continued, signal, idleTimeoutMs, true, remember(reused));
 				} catch (error) {
 					if (!(error instanceof ContinuationRefused) || signal.aborted) throw error;
 					refused.add(sessionId);
 					// Copilot answered before any output, so Pi has seen nothing: send the whole input on a new socket.
 				}
 			} else {
-				return exchange(reused.socket, frame, signal, false, remember(reused));
+				return exchange(reused.socket, frame, signal, idleTimeoutMs, false, remember(reused));
 			}
 		}
 
 		const socket = await connect(socketUrl, headers, signal, connectTimeoutMs);
 		const entry = keep(sessionId, socket, signature);
-		return exchange(socket, frame, signal, false, entry ? remember(entry) : () => socket.close());
+		return exchange(socket, frame, signal, idleTimeoutMs, false, entry ? remember(entry) : () => socket.close());
 	};
 }
 
 function isJsonObject(value: unknown): value is Record<string, unknown> {
 	return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+// Pi decides from the error text whether to compact the context or retry, so the text keeps the frame's status, code
+// and message. Other fields of the frame stay out of it.
+function protocolError(frame: Record<string, unknown>): Error {
+	const nested = isJsonObject(frame.error) ? frame.error : {};
+	const text = (value: unknown) => (typeof value === "string" && value !== "" ? value : undefined);
+	const field = (name: string) => text(nested[name]) ?? text(frame[name]);
+	// The frame's own `type` is always "error". The nested one names the class, such as `rate_limit_error`.
+	const code = field("code") ?? text(nested.type);
+	const message = field("message");
+	const status = [frame.status, nested.status].find((value) => Number.isInteger(value));
+	// Not "WebSocket error": Pi retries any error with that text, and a request Copilot rejects would fail again.
+	let summary = "Copilot WebSocket returned an error";
+	if (status !== undefined) summary += ` (${status})`;
+	if (code !== undefined) summary += `: ${truncate(code, MAX_ERROR_CODE_LENGTH)}`;
+	if (message !== undefined) summary += `${code === undefined ? ":" : " -"} ${truncate(message, MAX_ERROR_MESSAGE_LENGTH)}`;
+	return new Error(summary);
+}
+
+function truncate(text: string, max: number): string {
+	const characters = Array.from(text);
+	return characters.length <= max ? text : `${characters.slice(0, max).join("")}…`;
 }
 
 function abortError(): DOMException {
@@ -337,6 +368,16 @@ type ExchangeResult =
 	| { kind: "ended" }
 	| { kind: "failed" };
 
+// An error frame that answers a continued request may mean Copilot cannot continue it. A rate limit, a context overflow
+// or an access error would fail the whole request too, so it reaches Pi unchanged.
+function refusesContinuation(frame: Record<string, unknown>): boolean {
+	const nested = isJsonObject(frame.error) ? frame.error : {};
+	const status = [frame.status, nested.status].find((value) => Number.isInteger(value));
+	if (status === 401 || status === 403 || status === 429) return false;
+	const text = [nested.code, nested.type, nested.message, frame.code, frame.message].filter((v) => typeof v === "string");
+	return !/rate.?limit|context.?length|too.?many|quota|insufficient/i.test(text.join(" "));
+}
+
 // A continued request that fails before its first event. The caller sends the whole input again.
 class ContinuationRefused extends Error {}
 
@@ -346,6 +387,7 @@ function exchange(
 	socket: WebSocket,
 	frame: string,
 	signal: AbortSignal,
+	idleTimeoutMs: number,
 	continued: boolean,
 	done: (result: ExchangeResult) => void,
 ): Promise<Response> {
@@ -357,9 +399,22 @@ function exchange(
 		let pending: Uint8Array[] = [];
 		const output: unknown[] = [];
 		const encoder = new TextEncoder();
+		let timer: ReturnType<typeof setTimeout> | undefined;
+
+		// Without this limit, an open socket that stops sending frames leaves the request waiting. It runs from the request frame to the
+		// first response frame and between frames, as Pi's HTTP idle timeout does for a response body.
+		function armIdleTimer() {
+			clearTimeout(timer);
+			if (idleTimeoutMs <= 0 || idleTimeoutMs >= MAX_TIMER_MS) return;
+			timer = setTimeout(
+				() => fail(new Error(`Copilot WebSocket idle timeout: no frame for ${idleTimeoutMs}ms`)),
+				idleTimeoutMs,
+			);
+		}
 
 		function stop(result: ExchangeResult) {
 			state = { kind: "finished" };
+			clearTimeout(timer);
 			signal.removeEventListener("abort", onAbort);
 			socket.removeEventListener("message", onMessage);
 			socket.removeEventListener("error", onError);
@@ -403,9 +458,10 @@ function exchange(
 				return;
 			}
 			if (message.type === "error") {
-				fail(new Error("Copilot WebSocket returned a protocol error"), true);
+				fail(protocolError(message), refusesContinuation(message));
 				return;
 			}
+			armIdleTimer();
 			if (message.type === "response.output_item.done" && message.item !== undefined) output.push(message.item);
 			const chunk = encoder.encode(`data: ${text.replace(/\r\n|\r|\n/g, "\ndata: ")}\n\n`);
 			if (state.kind === "waiting") {
@@ -456,6 +512,7 @@ function exchange(
 			fail(new Error("Could not send Copilot WebSocket request"), true);
 			return;
 		}
+		armIdleTimer();
 		if (!continued) start();
 	});
 }

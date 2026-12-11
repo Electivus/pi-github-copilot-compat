@@ -86,12 +86,19 @@ Measured over the WebSocket on `gpt-6-luna-ws` in December 2026, one run each:
 | Output tokens for the same prompt at `xhigh` | 35,599 | 36,686 |
 | Cache read after a change from `high` to `low`, on a 43,000-token prompt | 42,919 tokens | 0 tokens |
 
+### Errors and timeouts on WebSocket models
+
+When Copilot answers a `-ws` request with an `error` frame, the error Pi sees has the frame's status, its `error.code` (or `error.type`) and its `error.message`, each cut to a fixed length. No other field of the frame reaches the error. Pi reads that text to decide what to do: a context overflow such as `context_length_exceeded` starts a compaction, and a 429 rate limit is retried. Shown offline against Pi 1.9.1 on December 11, 2026 by the test `a WebSocket error frame reaches Pi with the code and message that decide compaction or retry`, with made-up frames in the shape of OpenAI's Responses WebSocket; not checked against an error from a live account.
+
+A `-ws` request fails when the socket sends no frame for the time in Pi's `timeoutMs`, which Pi sets from its HTTP idle timeout (five minutes by default; disabled sets no limit). The limit runs from the request to the first frame and again after each frame, so a long answer that keeps streaming is not cut. Pi retries that error. The handshake keeps its own limit, Pi's `websocketConnectTimeoutMs`. Shown offline on December 11, 2026 by the tests in `websocket.test.ts` and by the test above.
+
 ### Connection reuse on WebSocket models
 
 Within a Pi session, a `-ws` model keeps its WebSocket open between requests, as Pi's own Codex WebSocket does. The code in `websocket.ts` shows these rules:
 
 - A request that continues the previous one sends only the items added since, with the previous response's ID as `previous_response_id`, on the same socket. It continues the previous request when its input starts with that request's input followed by the previous response's output as Pi sends it back, and nothing else in the request changed besides `max_output_tokens` and the initiator. Any other request sends its whole input.
-- If Copilot answers a continued request with an error before any output, the extension sends the whole input again on a new socket, and that session sends whole inputs from then on.
+- If Copilot answers a continued request with an error before any output, the extension sends the whole input again on a new socket, and that session sends whole inputs from then on. An error with status 401, 403 or 429, or whose code or message names a rate limit, a quota or the context length, reaches Pi as it is, since the whole input would fail the same way.
+- The image trimming in [Images](#images) still sizes the whole transcript, not the part a continued request sends. It can leave out seen images while the continued requests are still small; the request after a trim no longer continues the previous one and sends its whole, trimmed input once.
 - A new socket opens when the handshake headers change, such as after a token refresh or for a Fusion session token, after a failed or aborted request, and for a request sent while another one of the session is still streaming. That one closes when it ends.
 - An idle socket closes after 5 minutes, a socket older than 45 minutes takes no new request, and Pi closes a session's socket when the session ends.
 
@@ -170,6 +177,28 @@ So long retention costs more per write and pays off when a session has pauses ov
 
 Converted Claude models also declare these two lifetimes, which makes them eligible for Pi's cache warming under any retention. Pi's `cacheWarming` setting is `"idle"` by default, so warming is on unless you turn it off. Each warm repeats the last request with a one-token output cap; when measured, that request read the whole prompt from the cache, so it is billed at the cache-read price plus one output token.
 
+### Allowance and error hints
+
+Copilot reports the account's premium request allowance with each reply: in an `x-quota-snapshot-*` header on Chat Completions, and in `copilot_quota_snapshots` on the WebSocket's `response.completed` frame. VS Code reads both. Usage extensions for Pi look only at the native `github-copilot` provider, so this extension shows the allowance itself, in Pi's footer, while a model of this provider is selected:
+
+```
+Copilot 58.3% of 300 premium requests left · resets 2027-01-01
+```
+
+The line turns to the warning color at 10% or less, and clears when you select another provider's model. A reply without a valid snapshot leaves the last line as it was. The code reads the header and frame formats that VS Code's Copilot Chat parses; the tests check them with made-up values, and the line has not been checked against a live account.
+
+When a Chat Completions request fails with HTTP 401, 402, 403 or 429, the error message gets one more line that says what to do, such as signing in again or waiting for the monthly reset. Pi decides whether to retry or compact from the error text, so a test checks that the hint changes neither decision for any status. The WebSocket answers no HTTP status after its handshake, so its errors get no hint.
+
+### Images
+
+Pi resizes an image before it enters the session, until its base64 fits the model's `inputLimits.images.resize.maxBytes`. Each entry starts from Pi's built-in GitHub Copilot model, which in Pi 1.9.1 sets 2000 by 2000 pixels and 4.5 MiB.
+
+When Copilot's catalog for your account lists `capabilities.limits.vision` for a model, read at login and at each refresh as the context sizes are, the extension lowers that limit to `max_prompt_image_size`. The catalog gives that number in bytes and does not say whether it counts the file or its base64, so the extension uses it as the base64 limit, which holds under either reading. A larger number keeps Pi's limit. It also sets `max_prompt_images` as `inputLimits.images.maxPerMessage`. Pi 1.9.1 reads that field into the model but does not act on it yet. A credential from 0.12.1 or earlier keeps Pi's limits until its next refresh or login. The offline tests `a refresh stores the catalog's vision limits for the models it allows` and `Pi resizes images for every variant to the credential's vision limits` in `test.ts` check this against Pi 1.9.1 with a made-up catalog.
+
+Copilot rejects a request body over 5 MiB with HTTP 413. That limit comes from a comment in VS Code's Copilot Chat ("half the CAPI body-size limit (5 MB)") and from a measurement by [pi-ghcp-image-limits](https://github.com/Marvae/pi-ghcp-extensions/tree/main/packages/image-limits) that this repository has not repeated. Pi sends the whole session with each request, and it reads a 413 as a full context: it compacts, keeps the recent messages with their images, and the next request is as large.
+
+So before each request, on Chat Completions and on the WebSocket, the extension counts the UTF-8 bytes of the session's JSON. When the count passes 4.5 MiB, the oldest images that the model has already seen, meaning an assistant message that did not fail or abort follows them, leave the request until the remaining images fit 2.5 MiB, VS Code's budget for tool images, and the count is back under 4.5 MiB. Each one becomes a short note that says the model saw it earlier and, for an image a tool read from a file, which file to read again. The session keeps every image; only the request changes. An image left out once stays out of later requests, and images leave in batches, so the requests between two trims keep the same prefix and the prompt cache. Images the model has not seen are always sent, so a single message with more than 5 MiB of images still fails. The count is of Pi's messages, not of the bytes on the wire, which is why the trim starts with a margin. The tests in `images.test.ts` and the two `… leaves seen images out to stay under Copilot's body limit` tests in `test.ts` check this offline against Pi 1.9.1. Not checked on a live account.
+
 ## Copilot Fusion
 
 The model `fusion`, listed as **Copilot Fusion (Standard)**, lets Copilot pick the model for a session. It is a Pi virtual model. Before each request of a session whose selection is `fusion`, Pi asks the extension which model to use. On the first request of a session, the extension sends the last user message to Copilot's `/auto` endpoint. Copilot answers with a model and a session token. Every request of the session then runs on that model's entry in this provider and carries the token. Each reply names the routed model, and Pi's footer shows it next to the selection, as in `fusion • high → gpt-6-luna-ws • high`.
@@ -232,7 +261,9 @@ The tests use fake credentials and replace `fetch` and `WebSocket`; an unexpecte
 | `index.ts` | The provider, the login with catalog discovery, the model filter, the reasoning-effort mapping and the `fusion` virtual model |
 | `websocket.ts` | A `fetch` that sends a Responses request over a WebSocket and returns the frames as server-sent events |
 | `fusion.ts` | The Copilot Fusion routing: the `/auto` call and each session's routed model and token |
-| `test.ts`, `websocket.test.ts`, `fusion.test.ts` | Their tests |
+| `quota.ts` | Reading the allowance from a reply, the footer line, and the hints per HTTP status |
+| `images.ts` | Which images to leave out of a request to stay under Copilot's body limit |
+| `test.ts`, `websocket.test.ts`, `fusion.test.ts`, `quota.test.ts`, `images.test.ts` | Their tests |
 
 ## Repository settings
 
