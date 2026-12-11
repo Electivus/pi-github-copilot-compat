@@ -86,6 +86,12 @@ Measured over the WebSocket on `gpt-6-luna-ws` in December 2026, one run each:
 | Output tokens for the same prompt at `xhigh` | 35,599 | 36,686 |
 | Cache read after a change from `high` to `low`, on a 43,000-token prompt | 42,919 tokens | 0 tokens |
 
+### Errors and timeouts on WebSocket models
+
+When Copilot answers a `-ws` request with an `error` frame, the error Pi sees has the frame's status, its `error.code` (or `error.type`) and its `error.message`, each cut to a fixed length. No other field of the frame reaches the error. Pi reads that text to decide what to do: a context overflow such as `context_length_exceeded` starts a compaction, and a 429 rate limit is retried. Shown offline against Pi 1.9.1 on December 11, 2026 by the test `a WebSocket error frame reaches Pi with the code and message that decide compaction or retry`, with made-up frames in the shape of OpenAI's Responses WebSocket; not checked against an error from a live account.
+
+A `-ws` request fails when the socket sends no frame for the time in Pi's `timeoutMs`, which Pi sets from its HTTP idle timeout (five minutes by default; disabled sets no limit). The limit runs from the request to the first frame and again after each frame, so a long answer that keeps streaming is not cut. Pi retries that error. The handshake keeps its own limit, Pi's `websocketConnectTimeoutMs`. Shown offline on December 11, 2026 by the tests in `websocket.test.ts` and by the test above.
+
 ### Context size
 
 Every model defaults to the context size that Copilot's own catalog recommends for it, such as 200,000 tokens on Claude Opus 5.5 and 100,000 on Claude Haiku 5.5. The extension reads it from the first price tier's prompt limit in the catalog, at login and at each refresh.
@@ -175,7 +181,7 @@ When a Chat Completions request fails with HTTP 401, 402, 403 or 429, the error 
 
 Pi resizes an image before it enters the session, until its base64 fits the model's `inputLimits.images.resize.maxBytes`. Each entry starts from Pi's built-in GitHub Copilot model, which in Pi 1.9.1 sets 2000 by 2000 pixels and 4.5 MiB.
 
-When Copilot's catalog for your account lists `capabilities.limits.vision` for a model, read at login and at each refresh as the context sizes are, the extension lowers that limit to `max_prompt_image_size`. The catalog gives that number in bytes and does not say whether it counts the file or its base64, so the extension uses it as the base64 limit, which holds under either reading. A larger number keeps Pi's limit. It also sets `max_prompt_images` as `inputLimits.images.maxPerMessage`. Pi 1.9.1 reads that field into the model but does not act on it yet. A credential from 0.12.0 or earlier keeps Pi's limits until its next refresh or login. The offline tests `a refresh stores the catalog's vision limits for the models it allows` and `Pi resizes images for every variant to the credential's vision limits` in `test.ts` check this against Pi 1.9.1 with a made-up catalog.
+When Copilot's catalog for your account lists `capabilities.limits.vision` for a model, read at login and at each refresh as the context sizes are, the extension lowers that limit to `max_prompt_image_size`. The catalog gives that number in bytes and does not say whether it counts the file or its base64, so the extension uses it as the base64 limit, which holds under either reading. A larger number keeps Pi's limit. It also sets `max_prompt_images` as `inputLimits.images.maxPerMessage`. Pi 1.9.1 reads that field into the model but does not act on it yet. A credential from 0.12.1 or earlier keeps Pi's limits until its next refresh or login. The offline tests `a refresh stores the catalog's vision limits for the models it allows` and `Pi resizes images for every variant to the credential's vision limits` in `test.ts` check this against Pi 1.9.1 with a made-up catalog.
 
 Copilot rejects a request body over 5 MiB with HTTP 413. That limit comes from a comment in VS Code's Copilot Chat ("half the CAPI body-size limit (5 MB)") and from a measurement by [pi-ghcp-image-limits](https://github.com/Marvae/pi-ghcp-extensions/tree/main/packages/image-limits) that this repository has not repeated. Pi sends the whole session with each request, and it reads a 413 as a full context: it compacts, keeps the recent messages with their images, and the next request is as large.
 

@@ -241,9 +241,10 @@ for (const [description, event, expected] of [
 	["network failure", new Event("error"), "Copilot WebSocket network error"],
 	[
 		"protocol error",
-		new MessageEvent("message", { data: '{"type":"error","message":"private"}' }),
-		"Copilot WebSocket returned a protocol error",
+		new MessageEvent("message", { data: '{"type":"error","code":"server_error","message":"Try again","extra":"private"}' }),
+		"Copilot WebSocket returned an error: server_error - Try again",
 	],
+	["error frame without details", new MessageEvent("message", { data: '{"type":"error"}' }), "Copilot WebSocket returned an error"],
 	[
 		"invalid JSON",
 		new MessageEvent("message", { data: '{"payload":"private"' }),
@@ -295,3 +296,74 @@ for (const timeout of [0, 1]) {
 		assert.equal(await response.text(), 'data: {"type":"response.completed"}\n\n');
 	});
 }
+
+test("an error frame keeps only its status, a bounded code and a bounded message", async (t) => {
+	const { first } = mockTransport(t);
+	const fetch = copilotResponsesWebSocketFetch(base, "wire-model");
+	const pending = fetch(endpoint, request);
+	const socket = await first;
+	socket.open();
+	const response = await pending;
+	const rejected = assert.rejects(response.text(), (error: Error) => {
+		assert.equal(error.message, `Copilot WebSocket returned an error (503): ${"c".repeat(100)}… - ${"😊".repeat(1_000)}…`);
+		return true;
+	});
+	socket.message(
+		JSON.stringify({
+			type: "error",
+			status: 503,
+			error: { code: "c".repeat(101), message: "😊".repeat(1_001), param: "private" },
+		}),
+	);
+	await rejected;
+	assert.equal(socket.closed, true);
+});
+
+test("the idle timeout runs until the first frame and again between frames", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const { first } = mockTransport(t);
+	const fetch = copilotResponsesWebSocketFetch(base, "wire-model", 15_000, 1_000);
+	const pending = fetch(endpoint, request);
+	const socket = await first;
+	socket.open();
+	const response = await pending;
+	const rejected = assert.rejects(response.text(), { message: "Copilot WebSocket idle timeout: no frame for 1000ms" });
+	t.mock.timers.tick(999);
+	socket.message('{"type":"response.created"}');
+	t.mock.timers.tick(999);
+	assert.equal(socket.closed, false);
+	t.mock.timers.tick(1);
+	await rejected;
+	assert.equal(socket.closed, true);
+});
+
+for (const idle of [0, 2_147_483_647, 2_147_483_648]) {
+	test(`idle timeout ${idle} turns the limit off`, async (t) => {
+		t.mock.timers.enable({ apis: ["setTimeout"] });
+		const { first } = mockTransport(t);
+		const fetch = copilotResponsesWebSocketFetch(base, "wire-model", 15_000, idle);
+		const pending = fetch(endpoint, request);
+		const socket = await first;
+		socket.open();
+		const response = await pending;
+		t.mock.timers.tick(3_600_000);
+		assert.equal(socket.closed, false);
+		socket.message('{"type":"response.completed"}');
+		assert.equal(await response.text(), 'data: {"type":"response.completed"}\n\n');
+	});
+}
+
+test("the default idle timeout matches Pi's default of five minutes", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const { first } = mockTransport(t);
+	const fetch = copilotResponsesWebSocketFetch(base, "wire-model");
+	const pending = fetch(endpoint, request);
+	const socket = await first;
+	socket.open();
+	const response = await pending;
+	const rejected = assert.rejects(response.text(), /idle timeout: no frame for 300000ms/);
+	t.mock.timers.tick(299_999);
+	assert.equal(socket.closed, false);
+	t.mock.timers.tick(1);
+	await rejected;
+});

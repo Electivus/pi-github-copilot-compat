@@ -181,7 +181,12 @@ export function createCopilotCompatProvider(fusion: FusionRouter = createFusionR
 		const fusionHeaders: ProviderHeaders = token === undefined ? {} : { "Copilot-Session-Token": token };
 		return {
 			...withCopilotHeaders(context, { ...options, headers: { ...options?.headers, ...fusionHeaders } }),
-			fetch: copilotResponsesWebSocketFetch(model.baseUrl, wireId, options?.websocketConnectTimeoutMs),
+			fetch: copilotResponsesWebSocketFetch(
+				model.baseUrl,
+				wireId,
+				options?.websocketConnectTimeoutMs,
+				options?.timeoutMs,
+			),
 			maxRetries: 0,
 		};
 	};

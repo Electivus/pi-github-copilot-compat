@@ -18,10 +18,18 @@ const HTTP_ONLY_HEADERS = new Set([
 	"upgrade",
 ]);
 
+// Pi's own default for `timeoutMs`, which its HTTP transports use as the idle limit on a response body.
+const DEFAULT_IDLE_TIMEOUT_MS = 300_000;
+// Pi passes this, the largest delay setTimeout takes, when its HTTP idle timeout is disabled.
+const MAX_TIMER_MS = 2_147_483_647;
+const MAX_ERROR_CODE_LENGTH = 100;
+const MAX_ERROR_MESSAGE_LENGTH = 1_000;
+
 export function copilotResponsesWebSocketFetch(
 	baseUrl: string,
 	wireModelId: string,
 	connectTimeoutMs = 15_000,
+	idleTimeoutMs = DEFAULT_IDLE_TIMEOUT_MS,
 ): typeof globalThis.fetch {
 	const base = URL.parse(baseUrl);
 	if (!base || base.protocol !== "https:" || base.href !== `${base.origin}/`) {
@@ -74,12 +82,35 @@ export function copilotResponsesWebSocketFetch(
 		headers.set("X-Agent-Task-Id", randomUUID());
 		headers.set("X-Interaction-Id", randomUUID());
 
-		return streamSocket(socketUrl, headers, frame, signal, connectTimeoutMs);
+		return streamSocket(socketUrl, headers, frame, signal, connectTimeoutMs, idleTimeoutMs);
 	};
 }
 
 function isJsonObject(value: unknown): value is Record<string, unknown> {
 	return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+// Pi decides from the error text whether to compact the context or retry, so the text keeps the frame's status, code
+// and message. Other fields of the frame stay out of it.
+function protocolError(frame: Record<string, unknown>): Error {
+	const nested = isJsonObject(frame.error) ? frame.error : {};
+	const text = (value: unknown) => (typeof value === "string" && value !== "" ? value : undefined);
+	const field = (name: string) => text(nested[name]) ?? text(frame[name]);
+	// The frame's own `type` is always "error". The nested one names the class, such as `rate_limit_error`.
+	const code = field("code") ?? text(nested.type);
+	const message = field("message");
+	const status = [frame.status, nested.status].find((value) => Number.isInteger(value));
+	// Not "WebSocket error": Pi retries any error with that text, and a request Copilot rejects would fail again.
+	let summary = "Copilot WebSocket returned an error";
+	if (status !== undefined) summary += ` (${status})`;
+	if (code !== undefined) summary += `: ${truncate(code, MAX_ERROR_CODE_LENGTH)}`;
+	if (message !== undefined) summary += `${code === undefined ? ":" : " -"} ${truncate(message, MAX_ERROR_MESSAGE_LENGTH)}`;
+	return new Error(summary);
+}
+
+function truncate(text: string, max: number): string {
+	const characters = Array.from(text);
+	return characters.length <= max ? text : `${characters.slice(0, max).join("")}…`;
 }
 
 function abortError(): DOMException {
@@ -92,6 +123,7 @@ function streamSocket(
 	frame: string,
 	signal: AbortSignal,
 	connectTimeoutMs: number,
+	idleTimeoutMs: number,
 ): Promise<Response> {
 	return new Promise((resolve, reject) => {
 		let socket: WebSocket;
@@ -150,6 +182,18 @@ function streamSocket(
 				cancel: stop,
 			});
 			resolve(new Response(body, { headers: { "content-type": "text/event-stream" } }));
+			armIdleTimer();
+		}
+
+		// Without this limit, an open socket that stops sending frames leaves the request waiting. It runs from the request frame to the
+		// first response frame and between frames, as Pi's HTTP idle timeout does for a response body.
+		function armIdleTimer() {
+			clearTimeout(timer);
+			if (idleTimeoutMs <= 0 || idleTimeoutMs >= MAX_TIMER_MS) return;
+			timer = setTimeout(
+				() => fail(new Error(`Copilot WebSocket idle timeout: no frame for ${idleTimeoutMs}ms`)),
+				idleTimeoutMs,
+			);
 		}
 
 		function onMessage(event: MessageEvent) {
@@ -166,9 +210,10 @@ function streamSocket(
 				return;
 			}
 			if (message.type === "error") {
-				fail(new Error("Copilot WebSocket returned a protocol error"));
+				fail(protocolError(message));
 				return;
 			}
+			armIdleTimer();
 			state.controller.enqueue(encoder.encode(`data: ${text.replace(/\r\n|\r|\n/g, "\ndata: ")}\n\n`));
 			switch (message.type) {
 				case "response.completed":
