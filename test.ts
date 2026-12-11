@@ -1614,3 +1614,144 @@ test("a built-in price counts only when it rounds down to the catalog's credits 
 		});
 	}
 });
+
+// Two entries of Copilot's /models (API version 2026-09-21, Business account, December 11, 2026), renamed to IDs
+// that Pi's built-in catalog does not have.
+const newClaude = "claude-nova-6";
+const newWebSocket = "gpt-9-nova";
+function discoveredCatalog() {
+	const warning = [{ code: "client_version_deprecated", message: "Please update your client." }];
+	return catalogResponse(
+		{
+			billing: {
+				auto_discount: 0.1,
+				token_prices: {
+					batch_size: 1_000_000,
+					default: { cache_read_price: 20, cache_write_1h_price: 800, cache_write_price: 500, input_price: 400, max_prompt_tokens: 200_000, output_price: 2000 },
+					long_context: { cache_read_price: 20, cache_write_1h_price: 800, cache_write_price: 500, input_price: 400, max_prompt_tokens: 1_000_000, output_price: 2000 },
+				},
+			},
+			capabilities: {
+				family: newClaude,
+				limits: { max_context_window_tokens: 1_000_000, max_output_tokens: 128_000, max_prompt_tokens: 1_000_000, vision: { max_prompt_image_size: 3_145_728, max_prompt_images: 1 } },
+				supports: { adaptive_thinking: true, reasoning_effort: ["low", "medium", "high", "xhigh", "max"], streaming: true, tool_calls: true, vision: true },
+				type: "chat",
+			},
+			id: newClaude,
+			model_picker_enabled: true,
+			name: "Claude Nova 6",
+			policy: { state: "enabled" },
+			supported_endpoints: ["/v1/messages", "/chat/completions"],
+			vendor: "Anthropic",
+			warning_messages: warning,
+		},
+		{
+			billing: {
+				token_prices: {
+					batch_size: 1_000_000,
+					default: { cache_read_price: 10, cache_write_price: 250, input_price: 200, max_prompt_tokens: 272_000, output_price: 1000 },
+					long_context: { cache_read_price: 20, cache_write_price: 500, input_price: 400, max_prompt_tokens: 1_050_000, output_price: 1500 },
+				},
+			},
+			capabilities: {
+				limits: { max_context_window_tokens: 1_050_000, max_output_tokens: 128_000, max_prompt_tokens: 1_050_000 },
+				supports: { reasoning_effort: ["low", "medium", "high", "xhigh", "max"], streaming: true, tool_calls: true, vision: false },
+				type: "chat",
+			},
+			id: newWebSocket,
+			model_picker_enabled: true,
+			name: "GPT-9 Nova",
+			supported_endpoints: ["/responses", "ws:/responses"],
+			vendor: "OpenAI",
+		},
+		// Listed without prices, so the extension cannot bill it and leaves it out.
+		{ ...modelEntry("unpriced-1", [modelPath]), name: "Unpriced", capabilities: { limits: { max_prompt_tokens: 8_000, max_output_tokens: 1_000 } } },
+	);
+}
+
+test("a model Copilot's catalog lists and Pi's catalog does not still gets an entry", async (t) => {
+	const { provider, credentials, models } = setup();
+	const ids = [newClaude, newWebSocket, "unpriced-1"];
+	t.mock.method(globalThis, "fetch", async (input: FetchInput, init?: RequestInit) => {
+		const request = new Request(input, init);
+		if (request.url === "https://api.github.com/copilot_internal/v2/token") return tokenResponse(token);
+		assert.equal(request.url, `https://${catalogHost}/models`);
+		return discoveredCatalog();
+	});
+	const oauth = provider.auth.oauth;
+	assert.ok(oauth);
+	const credential = await oauth.refresh(fakeCredential({ availableModelIds: ids }), AbortSignal.timeout(5_000));
+	await credentials.modify(provider.id, async () => credential);
+	await models.refresh({ allowNetwork: false });
+	const available = await models.getAvailable(provider.id);
+	assert.deepEqual(available.map(({ id }) => id).sort(), [newClaude, `${newClaude}-long`, `${newWebSocket}-ws`, `${newWebSocket}-ws-long`]);
+
+	const claudeEntry = available.find(({ id }) => id === newClaude);
+	assert.partialDeepStrictEqual(claudeEntry, {
+		name: "Claude Nova 6",
+		api: "openai-completions",
+		input: ["text", "image"],
+		contextWindow: 200_000,
+		maxTokens: 128_000,
+		cost: { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 },
+		promptCache: { short: 300, long: 3600 },
+		reasoning: true,
+		thinkingLevelMap: { off: null, minimal: null, low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: "max" },
+	});
+	const ws = available.find(({ id }) => id === `${newWebSocket}-ws`);
+	assert.partialDeepStrictEqual(ws, {
+		name: "GPT-9 Nova (WebSocket)",
+		api: "openai-responses",
+		input: ["text"],
+		contextWindow: 272_000,
+		promptCache: { short: 1800 },
+		cost: { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 },
+	});
+
+	// A request goes to the credential's endpoint with the catalog's ID, a declared effort and the long cache marks.
+	assert.ok(claudeEntry);
+	let sent: Record<string, unknown> | undefined;
+	const fetch: typeof globalThis.fetch = async (input, init) => {
+		const request = new Request(input, init);
+		assert.equal(request.url, `https://${catalogHost}/chat/completions`);
+		assertCopilotIdentity(request.headers);
+		sent = await request.json();
+		const chunk = { id: "fake", choices: [{ index: 0, delta: { content: "ok" }, finish_reason: "stop" }] };
+		return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, { headers: { "Content-Type": "text/event-stream" } });
+	};
+	const context: Context = { systemPrompt: "Be brief", messages: [{ role: "user", timestamp: 0, content: "Hi" }] };
+	const reply = await models.completeSimple(claudeEntry, context, { fetch, reasoning: "xhigh", cacheRetention: "long" });
+	assert.equal(reply.stopReason, "stop", reply.errorMessage);
+	assert.partialDeepStrictEqual(sent, { model: newClaude, reasoning_effort: "xhigh" });
+	assert.ok(JSON.stringify(sent).includes('"copilot_cache_control":{"type":"ephemeral","ttl":"1h"}'));
+});
+
+test("a login turns on the policy of a new model only when this provider can serve it", async (t) => {
+	const { provider } = setup();
+	const enabled: string[] = [];
+	t.mock.method(globalThis, "fetch", async (input: FetchInput, init?: RequestInit) => {
+		const request = new Request(input, init);
+		switch (request.url) {
+			case "https://github.com/login/device/code":
+				return Response.json({ device_code: "d", user_code: "u", verification_uri: "https://github.com/login/device", interval: 1, expires_in: 60 });
+			case "https://github.com/login/oauth/access_token":
+				return Response.json({ access_token: "fake-github-token" });
+			case "https://api.github.com/copilot_internal/v2/token":
+				return tokenResponse(token);
+			case `https://${catalogHost}/models`: {
+				const unconfigured = (id: string, endpoints: string[]) => ({ ...modelEntry(id, endpoints), policy: { state: "unconfigured" } });
+				return catalogResponse(unconfigured("gpt-9-nova", ["/responses", "ws:/responses"]), unconfigured("messages-only-1", ["/v1/messages"]));
+			}
+			default: {
+				const match = request.url.match(/\/models\/([^/]+)\/policy$/);
+				assert.ok(match, `Unexpected request to ${request.url}`);
+				enabled.push(match[1]);
+				return new Response(null, { status: 200 });
+			}
+		}
+	});
+	const oauth = provider.auth.oauth;
+	assert.ok(oauth);
+	await oauth.login({ prompt: async () => "", notify: () => {}, signal: AbortSignal.timeout(10_000) });
+	assert.deepEqual(enabled, ["gpt-9-nova"]);
+});

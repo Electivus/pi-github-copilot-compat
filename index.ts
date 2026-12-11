@@ -53,9 +53,15 @@ type CatalogRoutes = {
 	maxOutputTokens: Record<string, number>;
 	tokenPrices: Record<string, ModelCost>;
 	imageLimits: ImageLimits;
+	modelInfo: ModelInfo;
 };
 
-type CatalogLimits = Pick<CatalogRoutes, "contextWindows" | "maxOutputTokens" | "tokenPrices" | "imageLimits">;
+type CatalogLimits = Pick<CatalogRoutes, "contextWindows" | "maxOutputTokens" | "tokenPrices" | "imageLimits" | "modelInfo"> &
+	Pick<Routes, "chatCompletions" | "webSocket">;
+
+// Per Copilot model ID, what the catalog says about a model that Pi's built-in catalog may not have: its name, its
+// vendor, whether it reads images, and the reasoning_effort values it lists.
+type ModelInfo = Record<string, { name: string; vendor?: string; vision: boolean; efforts: string[] }>;
 
 // Per Copilot model ID, the catalog's `capabilities.limits.vision`: the largest image in bytes and the most images
 // in one prompt.
@@ -63,6 +69,9 @@ type ImageLimits = Record<string, { maxBytes?: number; maxImages?: number }>;
 
 // Per Copilot model ID: the full prompt budget, and the size Copilot recommends when that is smaller.
 type ContextWindows = Record<string, { full: number; recommended?: number }>;
+
+// A request goes to the credential's own endpoint, which replaces this one.
+const DISCOVERED_BASE_URL = "https://api.individual.githubcopilot.com";
 
 // Pi's resize default when a model sets no `inputLimits.images.resize.maxBytes`: 4.5 MiB of base64.
 const PI_IMAGE_MAX_BYTES = 4_718_592;
@@ -183,7 +192,8 @@ export function createCopilotCompatProvider(
 
 	const catalog = copilot.getModels();
 	const known = new Set(catalog.map((model) => model.id));
-	const oauth = copilotOAuth(name, (modelId) => known.has(modelId));
+	// A sign-in turns on the policy of a model Pi knows, or of one Copilot lists on an endpoint this provider uses.
+	const oauth = copilotOAuth(name, (item) => typeof item.id === "string" && (known.has(item.id) || servesEndpoint(item)));
 	const builtinCosts = new Map(catalog.map((model) => [model.id, model.cost]));
 	const completions = openAICompletionsApi();
 	const responses = openAIResponsesApi();
@@ -212,12 +222,20 @@ export function createCopilotCompatProvider(
 			if (marksCache) markLongCache(payload);
 		});
 	};
-	for (const model of catalog) {
-		if (!hasApi(model, "openai-completions")) convertedIds.add(model.id);
-		if (hasApi(model, "anthropic-messages")) claudeIds.add(model.id);
+	const register = (model: Model<Api>, discovered?: ModelInfo[string]) => {
+		// A discovered Chat Completions entry takes the levels of the credential, as a converted one does.
+		if (!hasApi(model, "openai-completions") || discovered) convertedIds.add(model.id);
+		if (hasApi(model, "anthropic-messages") || discovered?.vendor === "Anthropic") claudeIds.add(model.id);
 		if (hasApi(model, "openai-responses")) responsesIds.add(model.id);
 		for (const suffix of ["-long", "-ws", "-ws-long"]) catalogIds.set(`${model.id}${suffix}`, model.id);
-	}
+	};
+	for (const model of catalog) register(model);
+	// Pi's built-in catalog, plus each model the credential's catalog allows that Pi does not know yet.
+	const modelsFor = (limits: CatalogLimits) => {
+		const discovered = discoveredModels(known, limits);
+		for (const model of discovered) register(model, limits.modelInfo[model.id]);
+		return exposedModels([...catalog, ...discovered], limits);
+	};
 	// A request of a Fusion session carries its token to the routed model, which Copilot then bills as Fusion.
 	// Copilot bills a request with another model's token at list price, so this check is the only guard.
 	const sessionToken = (model: Model<Api>, options: StreamOptions | undefined) => {
@@ -251,7 +269,7 @@ export function createCopilotCompatProvider(
 			maxRetries: 0,
 		};
 	};
-	let current = exposedModels(catalog, catalogLimitsOf(undefined));
+	let current = modelsFor(catalogLimitsOf(undefined));
 	// A model this provider serves over Responses runs on the WebSocket or not at all: `mai-code-2-flash` also
 	// lists /chat/completions and answers 400 there. A Chat Completions entry has the levels its requests accept.
 	const routesOf = (models: readonly Model<Api>[], allowed: Routes) =>
@@ -356,7 +374,7 @@ export function createCopilotCompatProvider(
 		getModels: () => current,
 		getAllModels: () => current,
 		async refreshModels(context) {
-			const next = exposedModels(catalog, catalogLimitsOf(context.credential));
+			const next = modelsFor(catalogLimitsOf(context.credential));
 			const limits = fusionLimitsOf(next, context.credential);
 			await context.publish({
 				update: () => {
@@ -464,6 +482,45 @@ function exposedModels(catalog: readonly Model<Api>[], limits: CatalogLimits): M
 	});
 }
 
+// An entry for a model that Copilot's catalog lists and Pi's built-in catalog does not. It needs the catalog's name,
+// context window, output limit and prices; without one of them the model stays out of the picker. Compatibility
+// flags that Pi sets per model are left at their defaults.
+function discoveredModels(known: ReadonlySet<string>, limits: CatalogLimits): Model<Api>[] {
+	const ids = new Set([...limits.chatCompletions, ...limits.webSocket]);
+	return [...ids].flatMap((modelId): Model<Api>[] => {
+		const info = limits.modelInfo[modelId];
+		const window = limits.contextWindows[modelId];
+		const maxTokens = limits.maxOutputTokens[modelId];
+		const cost = limits.tokenPrices[modelId];
+		if (known.has(modelId) || !info || !window || maxTokens === undefined || !cost) return [];
+		const base = {
+			id: modelId,
+			name: info.name,
+			provider: id,
+			baseUrl: DISCOVERED_BASE_URL,
+			reasoning: info.efforts.length > 0,
+			input: info.vision ? (["text", "image"] as const satisfies Model<Api>["input"]) : (["text"] as const satisfies Model<Api>["input"]),
+			cost,
+			contextWindow: window.full,
+			maxTokens,
+			headers: { ...COPILOT_HEADERS },
+		};
+		if (limits.webSocket.has(modelId)) {
+			const model: Model<"openai-responses"> = { ...base, api: "openai-responses" };
+			return [info.efforts.length > 0 ? withReasoningEffort(model, new Set(info.efforts)) : model];
+		}
+		// `chatCompletionsModel` gives a Claude entry its cache lifetimes only when its API is Anthropic Messages.
+		return [
+			{
+				...base,
+				api: "openai-completions",
+				...(info.vendor === "Anthropic" ? { promptCache: { short: 300, long: 3600 } } : {}),
+				compat: CONVERTED_COMPAT,
+			},
+		];
+	});
+}
+
 function plainWebSocketModels(models: readonly Model<Api>[]): Model<Api>[] {
 	return models.filter((model) => hasApi(model, "openai-responses") && model.id.endsWith("-ws"));
 }
@@ -499,16 +556,19 @@ function chatCompletionsModel(model: Model<Api>): Model<"openai-completions"> {
 		provider: id,
 		// Measured on Copilot: a Claude prompt cache entry lasts five minutes, or one hour when the request asks.
 		promptCache: hasApi(model, "anthropic-messages") ? { short: 300, long: 3600 } : undefined,
-		compat: {
-			supportsReasoningEffort: true,
-			thinkingFormat: "openai",
-			supportsStore: false,
-			supportsUsageInStreaming: false,
-			supportsLongCacheRetention: false,
-			maxTokensField: "max_tokens",
-		},
+		compat: CONVERTED_COMPAT,
 	};
 }
+
+// How Copilot's Chat Completions takes a model that Pi's catalog serves on another API.
+const CONVERTED_COMPAT: Model<"openai-completions">["compat"] = {
+	supportsReasoningEffort: true,
+	thinkingFormat: "openai",
+	supportsStore: false,
+	supportsUsageInStreaming: false,
+	supportsLongCacheRetention: false,
+	maxTokensField: "max_tokens",
+};
 
 // Copilot rejects a reasoning_effort outside the levels it declares, so every other level is hidden.
 function withReasoningEffort<M extends Model<Api>>(model: M, levels: ReadonlySet<string>): M {
@@ -747,6 +807,7 @@ function noCatalogRoutes(): CatalogRoutes {
 		maxOutputTokens: {},
 		tokenPrices: {},
 		imageLimits: {},
+		modelInfo: {},
 	};
 }
 
@@ -784,6 +845,7 @@ function readCatalogRoutes(
 	const outputs = new Map<string, number>();
 	const prices = new Map<string, ModelCost>();
 	const images = new Map<string, ImageLimits[string]>();
+	const info = new Map<string, ModelInfo[string]>();
 	const available = new Set(stringList(availableModelIds));
 	const now = Date.now();
 	for (const raw of Array.isArray(data) ? data : []) {
@@ -800,6 +862,7 @@ function readCatalogRoutes(
 			outputs.delete(item.id);
 			prices.delete(item.id);
 			images.delete(item.id);
+			info.delete(item.id);
 		} else if (available.has(item.id)) {
 			const endpoints = stringList(item.supported_endpoints);
 			// VS Code never calls a model that lists /responses on Chat Completions. `mai-code-2` and
@@ -818,6 +881,14 @@ function readCatalogRoutes(
 			if (cost) prices.set(item.id, cost);
 			const vision = readVisionLimits(item);
 			if (vision) images.set(item.id, vision);
+			if (typeof item.name === "string" && item.name.trim()) {
+				info.set(item.id, {
+					name: item.name.trim(),
+					...(typeof item.vendor === "string" ? { vendor: item.vendor } : {}),
+					vision: supports?.vision === true,
+					efforts: [...stringList(supports?.reasoning_effort)],
+				});
+			}
 		}
 	}
 	return {
@@ -828,7 +899,13 @@ function readCatalogRoutes(
 		maxOutputTokens: Object.fromEntries(outputs),
 		tokenPrices: Object.fromEntries(prices),
 		imageLimits: Object.fromEntries(images),
+		modelInfo: Object.fromEntries(info),
 	};
+}
+
+function servesEndpoint(item: Record<string, unknown>): boolean {
+	const endpoints = stringList(item.supported_endpoints);
+	return endpoints.includes("ws:/responses") || (endpoints.includes("/chat/completions") && !endpoints.includes("/responses"));
 }
 
 function readVisionLimits(item: Record<string, unknown>): ImageLimits[string] | undefined {
@@ -925,7 +1002,8 @@ function readTokenPrices(
 		const listed = asRecord(value);
 		const input = rate(listed?.input_price, exact?.input);
 		const output = rate(listed?.output_price, exact?.output);
-		const cacheRead = rate(listed?.cache_price, exact?.cacheRead);
+		// API version 2026-09-21 renamed `cache_price` to `cache_read_price`.
+		const cacheRead = rate(listed?.cache_read_price ?? listed?.cache_price, exact?.cacheRead);
 		const cacheWrite = rate(listed?.cache_write_price, exact?.cacheWrite);
 		if (input === undefined || output === undefined || cacheRead === undefined || cacheWrite === undefined) {
 			return undefined;
@@ -939,7 +1017,7 @@ function readTokenPrices(
 	const long = tier(prices.long_context, builtin?.tiers?.find((item) => item.inputTokensAbove === limit));
 	if (!long) return undefined;
 	const longTier = asRecord(prices.long_context);
-	const same = ["input_price", "output_price", "cache_price", "cache_write_price"].every(
+	const same = ["input_price", "output_price", "cache_price", "cache_read_price", "cache_write_price"].every(
 		(key) => longTier?.[key] === defaultTier?.[key],
 	);
 	return same || limit === undefined ? base : { ...base, tiers: [{ inputTokensAbove: limit, ...long }] };
@@ -947,7 +1025,15 @@ function readTokenPrices(
 
 function catalogLimitsOf(credential: unknown): CatalogLimits {
 	const stored = asRecord(credential);
-	const limits: CatalogLimits = { contextWindows: {}, maxOutputTokens: {}, tokenPrices: {}, imageLimits: {} };
+	const allowed = credential !== undefined && asRecord(credential)?.type === "oauth" ? allowedRoutes(credential as OAuthCredential) : noRoutes;
+	const limits: CatalogLimits = {
+		contextWindows: {},
+		maxOutputTokens: {},
+		tokenPrices: {},
+		imageLimits: {},
+		modelInfo: {},
+		...allowed,
+	};
 	for (const [modelId, value] of Object.entries(asRecord(stored?.contextWindows) ?? {})) {
 		const window = asRecord(value);
 		const full = positive(window?.full);
@@ -966,6 +1052,16 @@ function catalogLimitsOf(credential: unknown): CatalogLimits {
 	for (const [modelId, value] of Object.entries(asRecord(stored?.imageLimits) ?? {})) {
 		const images = storedImageLimits(value, "maxBytes", "maxImages");
 		if (images) limits.imageLimits[modelId] = images;
+	}
+	for (const [modelId, value] of Object.entries(asRecord(stored?.modelInfo) ?? {})) {
+		const entry = asRecord(value);
+		if (typeof entry?.name !== "string" || !entry.name) continue;
+		limits.modelInfo[modelId] = {
+			name: entry.name,
+			...(typeof entry.vendor === "string" ? { vendor: entry.vendor } : {}),
+			vision: entry.vision === true,
+			efforts: [...stringList(entry.efforts)],
+		};
 	}
 	return limits;
 }

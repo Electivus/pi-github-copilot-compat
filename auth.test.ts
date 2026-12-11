@@ -10,7 +10,7 @@ const identityOf = (headers: Headers) =>
 	["User-Agent", "Editor-Version", "Editor-Plugin-Version", "Copilot-Integration-Id"].map((name) => headers.get(name));
 
 const token = "tid=fake;exp=1;proxy-ep=proxy.business.githubcopilot.test;";
-const oauth = copilotOAuth("Copilot", (modelId) => modelId !== "unknown-model");
+const oauth = copilotOAuth("Copilot", (item) => item.id !== "unknown-model");
 
 function interaction(answer: string, events: unknown[] = []) {
 	return { prompt: async () => answer, notify: (event: unknown) => void events.push(event), signal: AbortSignal.timeout(10_000) };
@@ -93,7 +93,7 @@ test("the picker list skips disabled models and models without tools, and only k
 		{ id: "unknown-model", model_picker_enabled: true, policy: { state: "unconfigured" } },
 		{ id: "unpicked", model_picker_enabled: false, policy: { state: "unconfigured" } },
 	];
-	const knows = (modelId: string) => modelId !== "unknown-model";
+	const knows = (item: Record<string, unknown>) => item.id !== "unknown-model";
 	assert.deepEqual(readAccountModels({ data }, false, knows), {
 		availableModelIds: ["on", "ask", "unknown-model"],
 		policyModelIds: ["ask"],
