@@ -502,6 +502,12 @@ function exchange(
 			fail(new Error("Copilot WebSocket closed before a terminal response"), true);
 		}
 
+		// The signal can abort between the handshake and this call, after the handshake stopped listening.
+		if (signal.aborted) {
+			done({ kind: "failed" });
+			reject(abortError());
+			return;
+		}
 		socket.addEventListener("message", onMessage);
 		socket.addEventListener("error", onError);
 		socket.addEventListener("close", onClose);

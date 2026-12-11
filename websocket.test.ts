@@ -599,3 +599,18 @@ test("a continued request that hits a rate limit reaches Pi without a retry", as
 	await assert.rejects(limited, /Copilot WebSocket returned an error \(429\): rate_limit_exceeded - slow down/);
 	assert.equal(sockets.length, 1);
 });
+
+for (const sessionId of [undefined, "session-g"]) {
+	test(`an abort right after the handshake opens never sends response.create (${sessionId ?? "no session"})`, async (t) => {
+		const { first } = mockTransport(t);
+		const controller = new AbortController();
+		const fetch = copilotResponsesWebSocketFetch(base, "wire-model", 15_000, 0, sessionId);
+		const pending = fetch(endpoint, { ...request, signal: controller.signal });
+		const socket = await first;
+		socket.addEventListener("open", () => controller.abort(), { once: true });
+		socket.open();
+		await assert.rejects(pending, { name: "AbortError" });
+		assert.deepEqual(socket.sent, []);
+		assert.equal(socket.closed, true);
+	});
+}
