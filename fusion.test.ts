@@ -30,6 +30,15 @@ import {
 import extension, { createCopilotCompatProvider } from "./index.ts";
 import { closeCopilotWebSocketSessions } from "./websocket.ts";
 
+// The identity every request to Copilot carries, spelled out so that a change to it fails here.
+function assertCopilotIdentity(headers: Headers) {
+	assert.deepEqual(
+		["User-Agent", "Editor-Version", "Editor-Plugin-Version", "Copilot-Integration-Id"].map((name) => headers.get(name)),
+		["GitHubCopilotChat/0.35.0", "vscode/1.107.0", "copilot-chat/0.35.0", "vscode-chat"],
+	);
+}
+
+
 const catalogHost = "api.business.githubcopilot.test";
 const token = `tid=fake;proxy-ep=${catalogHost.replace("api.", "proxy.")};`;
 const other = "gpt-6-luna";
@@ -325,12 +334,12 @@ test("a user request routes through /auto and the session's request runs on the 
 	assert.equal(headers.get("Authorization"), `Bearer ${token}`);
 	assert.equal(headers.get("Content-Type"), "application/json");
 	assert.equal(headers.get("X-GitHub-Api-Version"), "2026-09-21");
-	assert.equal(headers.get("Copilot-Integration-Id"), "vscode-chat");
-	assert.ok(headers.has("Editor-Version"));
+	assertCopilotIdentity(headers);
 
 	const reply = await send(chosen.model.id, context, "session");
 	stopped(reply);
 	assert.equal(sockets.length, 1);
+	assertCopilotIdentity(sockets[0].headers);
 	assert.equal(sockets[0].headers.get("Copilot-Session-Token"), "fake-session-token");
 	assert.equal(sockets[0].headers.get("X-GitHub-Api-Version"), "2026-09-21");
 	assert.equal(sockets[0].frames[0].model, routed);

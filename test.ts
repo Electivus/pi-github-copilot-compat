@@ -36,6 +36,14 @@ const modelPath = "/chat/completions";
 
 type FetchInput = Parameters<typeof fetch>[0];
 
+// The identity every request to Copilot carries, spelled out so that a change to it fails here.
+function assertCopilotIdentity(headers: Headers) {
+	assert.deepEqual(
+		["User-Agent", "Editor-Version", "Editor-Plugin-Version", "Copilot-Integration-Id"].map((name) => headers.get(name)),
+		["GitHubCopilotChat/0.35.0", "vscode/1.107.0", "copilot-chat/0.35.0", "vscode-chat"],
+	);
+}
+
 function fakeCredential(overrides?: Partial<OAuthCredential>): OAuthCredential {
 	return {
 		type: "oauth",
@@ -97,7 +105,7 @@ test("native enterprise OAuth login gates exact advertised endpoints and keeps c
 				assert.equal(request.headers.get("Authorization"), `Bearer ${token}`);
 				if (request.redirect !== "error") return catalogResponse(...snapshot.map((id) => modelEntry(id)));
 				assert.ok(init?.signal);
-				assert.equal(request.headers.get("Editor-Version"), native.getModels()[0]?.headers?.["Editor-Version"]);
+				assertCopilotIdentity(request.headers);
 				return catalogResponse(
 					{
 						...modelEntry(claude, ["/v1/messages", modelPath]),
@@ -553,7 +561,7 @@ test("sends Claude to Chat Completions with Copilot headers and does not fall ba
 		assert.equal(request.headers.get("X-Initiator"), "user");
 		assert.equal(request.headers.get("Openai-Intent"), "conversation-edits");
 		assert.equal(request.headers.get("Copilot-Vision-Request"), "true");
-		assert.ok(request.headers.has("Copilot-Integration-Id"));
+		assertCopilotIdentity(request.headers);
 		const payload = await request.json();
 		assert.ok(payload && typeof payload === "object");
 		assert.partialDeepStrictEqual(payload, { model: claude, stream: true, max_tokens: 16 });

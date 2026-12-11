@@ -29,6 +29,7 @@ import { clampThinkingLevel, createProvider, hasApi } from "@earendil-works/pi-a
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
 import type { ExtensionAPI, ExtensionContext, ExtensionVirtualModel } from "@earendil-works/pi-coding-agent";
 import { createFusionRouter, FUSION_EFFORTS, type FusionEffort, type FusionRouter, type Route } from "./fusion.ts";
+import { COPILOT_HEADERS, dynamicHeaders, hasImages } from "./identity.ts";
 import { withinBodyLimit } from "./images.ts";
 import {
 	type CopilotQuota,
@@ -182,7 +183,6 @@ export function createCopilotCompatProvider(
 
 	const catalog = copilot.getModels();
 	const builtinCosts = new Map(catalog.map((model) => [model.id, model.cost]));
-	const headers = { ...copilot.headers, ...catalog[0]?.headers };
 	const completions = openAICompletionsApi();
 	const responses = openAIResponsesApi();
 	// Every variant ID this provider adds (`-ws`, `-long`) mapped to the Copilot model ID it stands for.
@@ -279,9 +279,9 @@ export function createCopilotCompatProvider(
 				...oauth,
 				name,
 				login: (interaction, options) =>
-					withCatalog(() => oauth.login(interaction, options), undefined, oauth, headers, builtinCosts, interaction.signal),
+					withCatalog(() => oauth.login(interaction, options), undefined, oauth, builtinCosts, interaction.signal),
 				refresh: (credential, signal) =>
-					withCatalog(() => oauth.refresh(credential, signal), credential, oauth, headers, builtinCosts, signal),
+					withCatalog(() => oauth.refresh(credential, signal), credential, oauth, builtinCosts, signal),
 				toAuth(credential) {
 					const allowed = allowedRoutes(credential);
 					if (allowed.chatCompletions.size === 0 && allowed.webSocket.size === 0) {
@@ -439,6 +439,7 @@ function exposedModels(catalog: readonly Model<Api>[], limits: CatalogLimits): M
 	return catalog.flatMap((builtin) => {
 		const model: Model<Api> = {
 			...builtin,
+			headers: { ...COPILOT_HEADERS },
 			maxTokens: limits.maxOutputTokens[builtin.id] ?? builtin.maxTokens,
 			cost: limits.tokenPrices[builtin.id] ?? builtin.cost,
 			inputLimits: withImageLimits(builtin, limits.imageLimits[builtin.id]),
@@ -659,7 +660,6 @@ async function withCatalog(
 	getCredential: () => Promise<OAuthCredential>,
 	previous: OAuthCredential | undefined,
 	oauth: OAuthAuth,
-	headers: ProviderHeaders,
 	builtinCosts: ReadonlyMap<string, ModelCost>,
 	signal: AbortSignal,
 ): Promise<OAuthCredential> {
@@ -687,7 +687,7 @@ async function withCatalog(
 				const request = () =>
 					fetch(url, {
 						headers: {
-							...headers,
+							...COPILOT_HEADERS,
 							...authHeaders,
 							Accept: "application/json",
 							Authorization: `Bearer ${apiKey}`,
@@ -1009,23 +1009,4 @@ function allowedRoutes(credential: OAuthCredential): Routes {
 		chatCompletions: select(credential.chatCompletionsModelIds),
 		webSocket: select(credential.webSocketModelIds),
 	};
-}
-
-function dynamicHeaders(context: TranscriptContext): ProviderHeaders {
-	// The built-in adapter adds these only for github-copilot. Its helper is not an extension virtual module.
-	const last = context.messages.at(-1);
-	return {
-		"X-Initiator": last && last.role !== "user" ? "agent" : "user",
-		"Openai-Intent": "conversation-edits",
-		...(hasImages(context.messages) ? { "Copilot-Vision-Request": "true" } : {}),
-	};
-}
-
-function hasImages(messages: readonly TranscriptContext["messages"][number][]): boolean {
-	return messages.some(
-		(message) =>
-			(message.role === "user" || message.role === "toolResult") &&
-			Array.isArray(message.content) &&
-			message.content.some((item) => item.type === "image"),
-	);
 }
