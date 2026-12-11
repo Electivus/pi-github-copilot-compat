@@ -3,6 +3,7 @@
 // Models with -ws in their ID use Responses over WebSocket only. Sign in again to refresh an older catalog.
 // The picker is gated; direct model lookups and local models.json overrides are not a security boundary.
 
+import { setTimeout as sleep } from "node:timers/promises";
 import {
 	type Api,
 	type AssistantMessageEventStream,
@@ -25,7 +26,7 @@ import { calculateCost, lazyStream, openAICompletionsApi, openAIResponsesApi } f
 import { clampThinkingLevel, createProvider, hasApi } from "@earendil-works/pi-ai/models";
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
 import type { ExtensionAPI, ExtensionVirtualModel } from "@earendil-works/pi-coding-agent";
-import { createFusionRouter, FUSION_MODEL_ID, type FusionRouter } from "./fusion.ts";
+import { createFusionRouter, FUSION_MODEL_ID, type FusionRouter, type Route } from "./fusion.ts";
 import { copilotResponsesWebSocketFetch } from "./websocket.ts";
 
 type CopilotApi = "openai-completions" | "openai-responses";
@@ -66,6 +67,7 @@ const noRoutes: Routes = { chatCompletions: new Set(), webSocket: new Set() };
 export type CopilotCompatProvider = Provider<CopilotApi> & {
 	refreshModels: NonNullable<Provider<CopilotApi>["refreshModels"]>;
 	fusionModels(): ReadonlyMap<string, Model<Api>>;
+	fusionModel(route: Route): Model<Api> | undefined;
 	fusionLimits(): FusionLimits;
 };
 
@@ -188,9 +190,9 @@ export function createCopilotCompatProvider(fusion: FusionRouter = createFusionR
 				...oauth,
 				name,
 				login: (interaction, options) =>
-					withCatalog(() => oauth.login(interaction, options), oauth, headers, builtinCosts, interaction.signal),
+					withCatalog(() => oauth.login(interaction, options), undefined, oauth, headers, builtinCosts, interaction.signal),
 				refresh: (credential, signal) =>
-					withCatalog(() => oauth.refresh(credential, signal), oauth, headers, builtinCosts, signal),
+					withCatalog(() => oauth.refresh(credential, signal), credential, oauth, headers, builtinCosts, signal),
 				toAuth(credential) {
 					const allowed = allowedRoutes(credential);
 					if (allowed.chatCompletions.size === 0 && allowed.webSocket.size === 0) {
@@ -259,6 +261,17 @@ export function createCopilotCompatProvider(fusion: FusionRouter = createFusionR
 			});
 		},
 		fusionModels: () => routesOf(current, lastAllowed),
+		// The credential's catalog is read at sign-in and refresh. When it does not list the routed model, the model
+		// /auto returns can still show that it takes the one API this provider has an entry for, as VS Code reads it.
+		fusionModel(route) {
+			const { modelId, endpoints } = route;
+			const allowed = routesOf(current, lastAllowed).get(modelId);
+			if (allowed || !endpoints || route.toolCalls === false) return allowed;
+			const listed = { chatCompletions: new Set<string>(), webSocket: new Set<string>() };
+			if (endpoints.includes("ws:/responses")) listed.webSocket.add(modelId);
+			if (endpoints.includes("/chat/completions") && !endpoints.includes("/responses")) listed.chatCompletions.add(modelId);
+			return routesOf(current, listed).get(modelId);
+		},
 		fusionLimits: () => fusionLimits,
 	};
 }
@@ -280,7 +293,7 @@ function fusionModel(provider: CopilotCompatProvider, fusion: FusionRouter, limi
 			const routed = (model: Model<Api>) => ({ model, thinkingLevel: clampThinkingLevel(model, request.thinkingLevel) });
 			if (request.reason === "direct") {
 				const live = fusion.liveRoute(sessionId);
-				const model = (live && provider.fusionModels().get(live.modelId)) ?? request.previous?.model;
+				const model = (live && provider.fusionModel(live)) ?? request.previous?.model;
 				if (model) return routed(model);
 			}
 			const [sample] = webSocket;
@@ -297,11 +310,12 @@ function fusionModel(provider: CopilotCompatProvider, fusion: FusionRouter, limi
 				origin: auth.baseUrl ?? sample.baseUrl,
 				headers: { ...auth.headers, Authorization: `Bearer ${auth.apiKey}` },
 				prompt: lastUser ? textOf(lastUser) : "",
-				hasImage: Array.isArray(lastUser?.content) && lastUser.content.some((item) => item.type === "image"),
-				reachable: new Set(reachable.keys()),
+				// Every image in the context goes with the request, as the Copilot-Vision-Request header counts them.
+				hasImage: hasImages(request.messages),
+				reachable: (route) => provider.fusionModel(route) !== undefined,
 				signal: request.signal,
 			});
-			const model = reachable.get(chosen.modelId);
+			const model = provider.fusionModel(chosen);
 			if (!model) throw new Error("Copilot Fusion routed the session to a model this credential no longer allows");
 			return routed(model);
 		},
@@ -493,6 +507,7 @@ function withCopilotHeaders<T extends StreamOptions>(context: TranscriptContext,
 
 async function withCatalog(
 	getCredential: () => Promise<OAuthCredential>,
+	previous: OAuthCredential | undefined,
 	oauth: OAuthAuth,
 	headers: ProviderHeaders,
 	builtinCosts: ReadonlyMap<string, ModelCost>,
@@ -507,14 +522,11 @@ async function withCatalog(
 		throw new Error("GitHub Copilot OAuth failed");
 	}
 
-	let routes: CatalogRoutes = {
-		chatCompletionsModelIds: [],
-		webSocketModelIds: [],
-		reasoningEffortLevels: {},
-		contextWindows: {},
-		maxOutputTokens: {},
-		tokenPrices: {},
-	};
+	// A login starts from empty lists. A refresh keeps the lists the credential has when the catalog fails for a
+	// reason that says nothing about access: a timeout, a network error, HTTP 429 or 5xx, or an unreadable body.
+	// The picker still intersects them with the `availableModelIds` of this refresh. Only HTTP 401 or 403 clears them.
+	const empty = noCatalogRoutes();
+	let routes = previous ? catalogRoutesOf(previous) : empty;
 	try {
 		signal.throwIfAborted();
 		const { baseUrl, apiKey, headers: authHeaders } = await oauth.toAuth(credential);
@@ -522,29 +534,78 @@ async function withCatalog(
 			const url = new URL(baseUrl);
 			if (url.protocol === "https:" && url.href === `${url.origin}/`) {
 				url.pathname = "/models";
-				const response = await fetch(url, {
-					headers: {
-						...headers,
-						...authHeaders,
-						Accept: "application/json",
-						Authorization: `Bearer ${apiKey}`,
-						"X-GitHub-Api-Version": "2026-06-01",
-					},
-					redirect: "error",
-					signal: AbortSignal.any([signal, AbortSignal.timeout(5_000)]),
-				});
+				const request = () =>
+					fetch(url, {
+						headers: {
+							...headers,
+							...authHeaders,
+							Accept: "application/json",
+							Authorization: `Bearer ${apiKey}`,
+							"X-GitHub-Api-Version": "2026-06-01",
+						},
+						redirect: "error",
+						signal: AbortSignal.any([signal, AbortSignal.timeout(CATALOG_TIMEOUT_MS)]),
+					});
+				let response = await request();
+				const wait = response.status === 429 ? retryDelay(response.headers.get("Retry-After")) : undefined;
+				if (wait !== undefined) {
+					await response.body?.cancel();
+					await sleep(wait, undefined, { signal });
+					response = await request();
+				}
 				if (response.ok) {
-					routes = readCatalogRoutes(await response.json(), credential.availableModelIds, builtinCosts);
+					const payload: unknown = await response.json();
+					if (Array.isArray(asRecord(payload)?.data)) {
+						routes = readCatalogRoutes(payload, credential.availableModelIds, builtinCosts);
+					}
 				} else {
 					await response.body?.cancel();
+					if (response.status === 401 || response.status === 403) routes = empty;
 				}
 			}
 		}
 	} catch {
-		// Replace the previous allowlist even when discovery times out or fails.
+		// Keep `routes` as chosen above. An abort is rethrown below.
 	}
 	signal.throwIfAborted();
 	return { ...credential, ...routes };
+}
+
+const CATALOG_TIMEOUT_MS = 5_000;
+// The longest `Retry-After` the single retry waits for. A longer one keeps the previous lists at once.
+const CATALOG_RETRY_MAX_MS = 5_000;
+const CATALOG_RETRY_DEFAULT_MS = 1_000;
+
+// The wait before the one retry after HTTP 429, or undefined when there is no retry.
+function retryDelay(retryAfter: string | null): number | undefined {
+	if (retryAfter === null) return CATALOG_RETRY_DEFAULT_MS;
+	const seconds = Number(retryAfter.trim());
+	const ms = retryAfter.trim() !== "" && Number.isFinite(seconds) ? seconds * 1_000 : Date.parse(retryAfter) - Date.now();
+	if (!Number.isFinite(ms)) return undefined;
+	const delay = Math.max(0, ms);
+	return delay <= CATALOG_RETRY_MAX_MS ? delay : undefined;
+}
+
+function noCatalogRoutes(): CatalogRoutes {
+	return {
+		chatCompletionsModelIds: [],
+		webSocketModelIds: [],
+		reasoningEffortLevels: {},
+		contextWindows: {},
+		maxOutputTokens: {},
+		tokenPrices: {},
+	};
+}
+
+// The catalog fields a credential already has. Every reader validates them again, so they are copied as stored.
+// A field the credential lacks, as in one from an older version, stays empty.
+function catalogRoutesOf(credential: OAuthCredential): CatalogRoutes {
+	const routes = noCatalogRoutes();
+	const stored = credential as Record<string, unknown>;
+	for (const key of Object.keys(routes) as (keyof CatalogRoutes)[]) {
+		if (stored[key] !== undefined) Object.assign(routes, { [key]: stored[key] });
+	}
+	return routes;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -759,15 +820,18 @@ function allowedRoutes(credential: OAuthCredential): Routes {
 function dynamicHeaders(context: TranscriptContext): ProviderHeaders {
 	// The built-in adapter adds these only for github-copilot. Its helper is not an extension virtual module.
 	const last = context.messages.at(-1);
-	const hasImages = context.messages.some(
+	return {
+		"X-Initiator": last && last.role !== "user" ? "agent" : "user",
+		"Openai-Intent": "conversation-edits",
+		...(hasImages(context.messages) ? { "Copilot-Vision-Request": "true" } : {}),
+	};
+}
+
+function hasImages(messages: readonly TranscriptContext["messages"][number][]): boolean {
+	return messages.some(
 		(message) =>
 			(message.role === "user" || message.role === "toolResult") &&
 			Array.isArray(message.content) &&
 			message.content.some((item) => item.type === "image"),
 	);
-	return {
-		"X-Initiator": last && last.role !== "user" ? "agent" : "user",
-		"Openai-Intent": "conversation-edits",
-		...(hasImages ? { "Copilot-Vision-Request": "true" } : {}),
-	};
 }
