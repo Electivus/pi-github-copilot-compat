@@ -85,10 +85,10 @@ type RouteOptions = {
 	signal?: AbortSignal;
 };
 
-async function harness(t: TestContext, { credential = fakeCredential() } = {}) {
+async function harness(t: TestContext, { credential = fakeCredential(), effort = "fusion" } = {}) {
 	const { providers, virtualModels, handlers } = load();
 	const [provider] = providers;
-	const [fusion] = virtualModels;
+	const fusion = virtualModels.find(({ id }) => id === effort);
 	assert.ok(provider && fusion);
 	const credentials = new InMemoryCredentialStore();
 	const models = createModels({ credentials });
@@ -191,10 +191,14 @@ async function harness(t: TestContext, { credential = fakeCredential() } = {}) {
 		contextWindow: fusion.contextWindow ?? 0,
 		maxTokens: fusion.maxTokens ?? 0,
 	};
-	const route = async (context: Context, sessionId: string, options: RouteOptions = {}) =>
-		fusion.route(
+	const routeWith = (virtual: ExtensionVirtualModel, model: Model<Api>) => async (
+		context: Context,
+		sessionId: string,
+		options: RouteOptions = {},
+	) =>
+		virtual.route(
 			{
-				model: selected,
+				model,
 				thinkingLevel: options.thinkingLevel ?? "medium",
 				reason: options.reason ?? "user",
 				previous: options.previous && { model: options.previous },
@@ -203,6 +207,12 @@ async function harness(t: TestContext, { credential = fakeCredential() } = {}) {
 			},
 			contextOf(sessionId),
 		);
+	const route = routeWith(fusion, selected);
+	// The other effort's virtual model, as Pi would select and route it in the same session.
+	const otherEffort = virtualModels.find(({ id }) => id !== effort);
+	assert.ok(otherEffort);
+	const otherSelected: Model<Api> = { ...selected, id: otherEffort.id, name: otherEffort.name };
+	const routeOther = routeWith(otherEffort, otherSelected);
 	const catalogModel = (modelId: string) => {
 		const model = models.getModel(provider.id, modelId);
 		assert.ok(model, `No catalog model ${modelId}`);
@@ -228,6 +238,8 @@ async function harness(t: TestContext, { credential = fakeCredential() } = {}) {
 		fusion,
 		handlers,
 		selected,
+		otherSelected,
+		routeOther,
 		models,
 		route,
 		send,
@@ -254,8 +266,17 @@ test("the extension registers the provider, a fusion virtual model and its handl
 	const { providers, virtualModels, handlers } = load();
 	assert.equal(providers.length, 1);
 	assert.equal(providers[0].id, "github-copilot-compat");
-	assert.equal(virtualModels.length, 1);
-	const [fusion] = virtualModels;
+	assert.deepEqual(
+		virtualModels.map(({ id, name }) => [id, name]),
+		[
+			["fusion", "Copilot Fusion (Standard)"],
+			["fusion-high", "Copilot Fusion (High)"],
+		],
+	);
+	const [fusion, high] = virtualModels;
+	assert.deepEqual(high.thinkingLevels, fusion.thinkingLevels);
+	assert.equal(high.contextWindow, fusion.contextWindow);
+	assert.equal(high.maxTokens, fusion.maxTokens);
 	assert.equal(fusion.provider, "github-copilot-compat");
 	assert.equal(fusion.id, "fusion");
 	assert.equal(fusion.name, "Copilot Fusion (Standard)");
@@ -1047,6 +1068,43 @@ test("selecting another model ends the session's route, and selecting fusion aga
 	]);
 });
 
+test("fusion-high routes with the intelligence tier and its session's requests carry its token", async (t) => {
+	const { route, send, routing, answers, runs } = await harness(t, { effort: "fusion-high" });
+	answers.push(() => selection(routed, "high-token"));
+	const context = userAsks("Design the queue");
+	const chosen = await route(context, "session");
+	assert.equal(chosen.model.id, `${routed}-ws`);
+	stopped(await send(chosen.model.id, context, "session"));
+	assert.deepEqual(routing[0].body, { prompt: "Design the queue", tier: "intelligence", fusion: true });
+	assert.deepEqual(runs(), [[routed, "high-token"]]);
+});
+
+test("moving a session between fusion and fusion-high ends the previous effort's route and routes with the new tier", async (t) => {
+	const { ask, route, routeOther, send, select, selected, otherSelected, routing, answers, runs } = await harness(t);
+	answers.push(() => selection(routed, "standard-token"));
+	stopped(await ask(userAsks("Hello"), "session"));
+
+	select(otherSelected, "session");
+	answers.push(() => selection(routed, "high-token"));
+	const high = await routeOther(userAsks("Harder"), "session");
+	stopped(await send(high.model.id, userAsks("Harder"), "session"));
+
+	select(selected, "session");
+	answers.push(() => selection(routed, "standard-again"));
+	const standard = await route(userAsks("Easier"), "session");
+	stopped(await send(standard.model.id, userAsks("Easier"), "session"));
+
+	assert.deepEqual(
+		routing.map(({ body }) => (body as { tier: unknown }).tier),
+		["balance", "intelligence", "balance"],
+	);
+	assert.deepEqual(runs(), [
+		[routed, "standard-token"],
+		[routed, "high-token"],
+		[routed, "standard-again"],
+	]);
+});
+
 test("selecting fusion again keeps the session's route", async (t) => {
 	const { ask, select, routing, answers, runs, selected } = await harness(t);
 	answers.push(() => selection(routed, "first-token"));
@@ -1120,7 +1178,12 @@ async function fusionSession(t: TestContext, credential: OAuthCredential) {
 		session,
 		// What Pi shows before the first reply: the context usage's window and the selection's output limit.
 		limits: () => [session.getContextUsage()?.contextWindow, session.model?.maxTokens],
-		registrations: () => registrations.mock.calls.length,
+		// Registrations of `fusion`. Every refresh that registers it registers `fusion-high` with the same limits.
+		registrations: () => {
+			const ids = registrations.mock.calls.map(({ arguments: [model] }) => (model as { id: string }).id);
+			assert.equal(ids.filter((id) => id === "fusion-high").length, ids.filter((id) => id === "fusion").length);
+			return ids.filter((id) => id === "fusion").length;
+		},
 		storeCredential: (next: OAuthCredential) => credentials.modify("github-copilot-compat", async () => next),
 		refresh: () => modelRuntime.refresh({ allowNetwork: false }),
 	};

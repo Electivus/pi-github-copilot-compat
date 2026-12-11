@@ -6,6 +6,7 @@
 //
 // Output: a JSON report on stdout. Secrets (session tokens, the Copilot token) are left out of it.
 
+import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -31,6 +32,17 @@ const BILL_PROMPT = "Reply with the single word OK.";
 type Json = Record<string, unknown>;
 
 const bill = process.argv.includes("--bill");
+// `--bill-tokens=N` pads each billed prompt with about N tokens of random text, so the invoice shows a price per
+// token for each route. Each request gets its own text, so no prompt cache is shared between them. It sends only the
+// balance and intelligence routes, plus the same model without a session token as the list-price baseline.
+const billTokens = Number(process.argv.find((arg) => arg.startsWith("--bill-tokens="))?.split("=")[1] ?? 0);
+
+function billPrompt(): string {
+	if (!(billTokens > 0)) return BILL_PROMPT;
+	// A random 8-hex-digit word is about 4 tokens.
+	const words = Array.from({ length: Math.ceil(billTokens / 4) }, () => randomBytes(4).toString("hex"));
+	return `Ignore the following random words.\n${words.join(" ")}\n${BILL_PROMPT}`;
+}
 const report: Json = { startedAt: new Date().toISOString(), bill };
 
 function isRecord(value: unknown): value is Json {
@@ -197,7 +209,7 @@ async function viaWebSocket(base: string, token: string, modelId: string, header
 		const response = await fetchWs(`${base}/responses`, {
 			method: "POST",
 			headers: { ...COPILOT_HEADERS, Authorization: `Bearer ${token}`, "Content-Type": "application/json", ...headers },
-			body: JSON.stringify({ model: modelId, input: BILL_PROMPT, stream: true, reasoning: { effort: "low" }, store: false }),
+			body: JSON.stringify({ model: modelId, input: billPrompt(), stream: true, reasoning: { effort: "low" }, store: false }),
 			signal: AbortSignal.timeout(120_000),
 		});
 		const text = await response.text();
@@ -306,21 +318,25 @@ async function main() {
 		const plan: [string, string | undefined][] = [
 			["balance+fusion", routeModel("balance+fusion")],
 			["intelligence+fusion", routeModel("intelligence+fusion")],
-			["models/session", intentPick],
+			billTokens > 0 ? ["list-price", routeModel("balance+fusion")] : ["models/session", intentPick],
 		];
 		for (const [name, modelId] of plan) {
 			const sessionToken = tokens.get(name);
 			const model = catalog.find((entry) => entry.id === modelId);
-			if (!sessionToken || !model) {
+			if ((!sessionToken && name !== "list-price") || !model) {
 				runs.push({ route: name, model: modelId ?? null, skipped: "no token or no model" });
 				continue;
 			}
-			const headers = { "Copilot-Session-Token": sessionToken, "X-Initiator": "user", "Openai-Intent": "conversation-edits" };
+			const headers: Record<string, string> = {
+				...(sessionToken ? { "Copilot-Session-Token": sessionToken } : {}),
+				"X-Initiator": "user",
+				"Openai-Intent": "conversation-edits",
+			};
 			const transport = reachOf.get(model.id);
 			const at = new Date().toISOString();
 			if (transport === "chat") {
 				const result = await call(base, token, "/chat/completions", {
-					body: { model: model.id, messages: [{ role: "user", content: BILL_PROMPT }], stream: false },
+					body: { model: model.id, messages: [{ role: "user", content: billPrompt() }], stream: false },
 					headers,
 				}).catch((error: unknown) => (error instanceof Error ? error : new Error(String(error))));
 				if (result instanceof Error) {

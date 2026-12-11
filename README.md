@@ -209,11 +209,13 @@ So before each request, on Chat Completions and on the WebSocket, the extension 
 
 ## Copilot Fusion
 
-The model `fusion`, listed as **Copilot Fusion (Standard)**, lets Copilot pick the model for a session. It is a Pi virtual model. Before each request of a session whose selection is `fusion`, Pi asks the extension which model to use. On the first request of a session, the extension sends the last user message to Copilot's `/auto` endpoint. Copilot answers with a model and a session token. Every request of the session then runs on that model's entry in this provider and carries the token. Each reply names the routed model, and Pi's footer shows it next to the selection, as in `fusion • high → gpt-6-luna-ws • high`.
+The models `fusion`, listed as **Copilot Fusion (Standard)**, and `fusion-high`, listed as **Copilot Fusion (High)**, let Copilot pick the model for a session. Everything in this section about `fusion` holds for `fusion-high` too, unless it says otherwise. It is a Pi virtual model. Before each request of a session whose selection is `fusion`, Pi asks the extension which model to use. On the first request of a session, the extension sends the last user message to Copilot's `/auto` endpoint. Copilot answers with a model and a session token. Every request of the session then runs on that model's entry in this provider and carries the token. Each reply names the routed model, and Pi's footer shows it next to the selection, as in `fusion • high → gpt-6-luna-ws • high`.
 
-Only the Standard effort is available. Fusion High and Max are not.
+Fusion Max is not available.
 
-`/auto` takes a `tier`, and the extension sends `balance`. On December 11, 2026, with a Business account and `scripts/fusion-probe.ts` (Node 26, Pi 1.9.0), `/auto` with `fusion: true` answered `intelligence` and `fast` with a model and a session token, and answered `efficiency` with HTTP 400 `Fusion cannot be combined with the efficiency tier`. For a prompt it rated as high complexity, `intelligence` picked `claude-opus-5.5`, where `balance` and `fast` picked `gpt-6.1-terra`. For a prompt it rated as medium complexity, `intelligence` and `balance` picked `gpt-6.1-terra`, and `fast` picked `gpt-6-luna`. How Copilot bills a request with an `intelligence` token is not measured yet, so the extension does not offer it.
+`/auto` takes a `tier`. The extension sends `balance` for `fusion` and `intelligence` for `fusion-high`, as VS Code's agent host does for Fusion High when the account has no HydraFusion model, according to its code. On December 11, 2026, with a Business account and `scripts/fusion-probe.ts` (Node 26, Pi 1.9.0), `/auto` with `fusion: true` answered `intelligence` and `fast` with a model and a session token, and answered `efficiency` with HTTP 400 `Fusion cannot be combined with the efficiency tier`. For a prompt it rated as high complexity, `intelligence` picked `claude-opus-5.5`, where `balance` and `fast` picked `gpt-6.1-terra`. For a prompt it rated as medium complexity, `intelligence` and `balance` picked `gpt-6.1-terra`, and `fast` picked `gpt-6-luna`. The invoice listed the request with the `intelligence` token as `Fusion (High): GPT-6.1 Terra`, the one with the `balance` token as `Fusion (Standard): GPT-6.1 Terra`, and the one with the `/models/session` token as `Auto: MAI Code 2 Flash`.
+
+The same day, one request of about 69,000 input tokens with each token, on `gpt-6.1-terra` over the WebSocket, with different random text in each so that no cache was shared, cost about 6.0 AI credits each. Copilot reported every input token of both as a 30-minute cache write, and the catalog's cache write price for that model is 125 credits per million tokens, so both cost about 70% of the list price. On that model, Fusion High cost the same as Fusion Standard. Other models were not measured.
 
 The entry depends on the endpoints Copilot's catalog lists for the routed model:
 
@@ -244,7 +246,7 @@ A session keeps its routed model until Pi compacts it, Pi restarts, the token ex
 
 A compaction's summary requests run on the session's routed model, with no routing request. If the session has no routed model yet, they run on the model that answered last. Pi sends them with session IDs of their own, so they carry no session token, and Copilot bills them at the model's list price.
 
-When you pick another model by hand, the session's route ends. A model you pick in the same session runs without the token and is billed as itself. When you pick `fusion` again, the next request routes again. The extension does not store the route in the session file, so a session that Pi resumes after a restart also routes again.
+When you pick another model by hand, including the other Fusion effort, the session's route ends. A model you pick in the same session runs without the token and is billed as itself. When you pick `fusion` again, the next request routes again. The extension does not store the route in the session file, so a session that Pi resumes after a restart also routes again.
 
 The routing request sends the first 2,000 characters of the last user message, and `has_image` when any user message or tool result in the request has an image, since every image in the conversation goes with the request. When a later request brings the first image of a session, the session routes again with `has_image`, as VS Code does, unless the model `/auto` returned says it reads images (`capabilities.supports.vision`). If that routing request fails, or Copilot picks a model this extension cannot reach, the session keeps its model. Except on the routing after a compaction, a failed routing request ends that request with an error, and the next request routes again. Pi retries some errors on its own: when measured with an HTTP 503 answer to `/auto`, simulated, Pi retried the turn and it then succeeded.
 
@@ -268,11 +270,11 @@ npm test
 
 The tests use fake credentials and replace `fetch` and `WebSocket`; an unexpected request fails the test.
 
-`node scripts/fusion-probe.ts` checks the [Copilot Fusion](#copilot-fusion) endpoints against a real login. It reads Pi's stored credential for this provider, calls `/models`, `/auto` for each tier, `/models/session` and `/models/session/intent`, and prints a JSON report with every token left out. None of those calls runs a model. With `--bill`, it also sends one short request per session token, which Copilot bills.
+`node scripts/fusion-probe.ts` checks the [Copilot Fusion](#copilot-fusion) endpoints against a real login. It reads Pi's stored credential for this provider, calls `/models`, `/auto` for each tier, `/models/session` and `/models/session/intent`, and prints a JSON report with every token left out. None of those calls runs a model. With `--bill`, it also sends one short request per session token, which Copilot bills. `--bill-tokens=N` pads each of those requests with about N tokens of random text and sends the `balance` and `intelligence` routes plus the same model without a token, so the invoice shows a price per token.
 
 | File | Contents |
 | --- | --- |
-| `index.ts` | The provider, the login with catalog discovery, the model filter, the reasoning-effort mapping and the `fusion` virtual model |
+| `index.ts` | The provider, the login with catalog discovery, the model filter, the reasoning-effort mapping and the `fusion` and `fusion-high` virtual models |
 | `websocket.ts` | A `fetch` that sends a Responses request over a WebSocket and returns the frames as server-sent events |
 | `fusion.ts` | The Copilot Fusion routing: the `/auto` call and each session's routed model and token |
 | `quota.ts` | Reading the allowance from a reply, the footer line, and the hints per HTTP status |

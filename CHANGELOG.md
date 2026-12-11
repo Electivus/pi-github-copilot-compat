@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.15.0]
+
+### Added
+
+- `fusion-high`, listed as **Copilot Fusion (High)**, routes a session through `/auto` with the `intelligence` tier and otherwise works as `fusion`. Picking one Fusion effort ends the other's route in that session. Shown by the tests `fusion-high routes with the intelligence tier and its session's requests carry its token` and `moving a session between fusion and fusion-high ends the previous effort's route and routes with the new tier`, offline against Pi 1.9.1. Measured on December 11, 2026, with a Business account and Pi 1.9.0, outside Pi with `scripts/fusion-probe.ts`: the invoice listed a request with an `intelligence` token as `Fusion (High)`, and on `gpt-6.1-terra` it cost about 70% of the list price, the same as `Fusion (Standard)`. See [Copilot Fusion](README.md#copilot-fusion).
+
 ## [0.14.0]
 
 ### Changed
