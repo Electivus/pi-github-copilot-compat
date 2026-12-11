@@ -119,6 +119,17 @@ test("an image left out stays out, and images leave in batches so most requests 
 	assert.deepEqual(trims, [5, 8, 11, 14]);
 });
 
+test("when text fills the request, seen images leave past the image budget", () => {
+	const context = transcript([
+		user([{ type: "text", text: "This one" }, image("p1", 2 * MiB)]),
+		reply(),
+		user("x".repeat(4 * MiB)),
+	]);
+	const sent = withinBodyLimit(context);
+	assert.deepEqual(imageTags(sent.messages), []);
+	assert.ok(JSON.stringify(sent.messages).length < JSON.stringify(context.messages).length - MiB);
+});
+
 test("images the model has not seen are sent even past the limit", () => {
 	const context = transcript([
 		user("Earlier"),
