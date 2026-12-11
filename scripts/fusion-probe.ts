@@ -1,0 +1,281 @@
+// Measures what Copilot's routing endpoints return for a real login, for the Fusion questions in the README.
+//
+// Run with Node 24: `node scripts/fusion-probe.ts` reads Pi's stored credential for this provider and calls only
+// routing and catalog endpoints, which run no model. `--bill` also sends one short request per session token, so
+// the invoice can show which of them Copilot bills as Fusion. Tokens are never printed.
+//
+// Output: a JSON report on stdout. Secrets (session tokens, the Copilot token) are left out of it.
+
+import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+
+const PROVIDER_IDS = ["github-copilot-compat", "github-copilot"];
+const COPILOT_HEADERS = {
+	"User-Agent": "GitHubCopilotChat/0.35.0",
+	"Editor-Version": "vscode/1.107.0",
+	"Editor-Plugin-Version": "copilot-chat/0.35.0",
+	"Copilot-Integration-Id": "vscode-chat",
+};
+const FUSION_API_VERSION = "2026-09-21";
+const PROMPT =
+	"Refactor this TypeScript function to use async/await and add error handling: function load(u) { return fetch(u).then(r => r.json()); }";
+const BILL_PROMPT = "Reply with the single word OK.";
+
+type Json = Record<string, unknown>;
+
+const bill = process.argv.includes("--bill");
+const report: Json = { startedAt: new Date().toISOString(), bill };
+
+function isRecord(value: unknown): value is Json {
+	return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function loadCredential(): { access: string; refresh?: string; expires?: number; enterpriseUrl?: string; provider: string } {
+	const dir = process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent");
+	const auth: unknown = JSON.parse(readFileSync(join(dir, "auth.json"), "utf8"));
+	if (!isRecord(auth)) throw new Error("auth.json is not an object");
+	for (const provider of PROVIDER_IDS) {
+		const entry = auth[provider];
+		if (isRecord(entry) && typeof entry.access === "string") {
+			return {
+				provider,
+				access: entry.access,
+				refresh: typeof entry.refresh === "string" ? entry.refresh : undefined,
+				expires: typeof entry.expires === "number" ? entry.expires : undefined,
+				enterpriseUrl: typeof entry.enterpriseUrl === "string" ? entry.enterpriseUrl : undefined,
+			};
+		}
+	}
+	throw new Error(`No Copilot credential in auth.json under ${PROVIDER_IDS.join(" or ")}. Sign in with Pi first.`);
+}
+
+// Exchanges the stored GitHub token for a fresh Copilot token in memory, as Pi's refresh does. Nothing is written.
+async function freshToken(credential: ReturnType<typeof loadCredential>): Promise<string> {
+	if (credential.expires === undefined || credential.expires > Date.now() + 60_000 || !credential.refresh) {
+		return credential.access;
+	}
+	const domain = credential.enterpriseUrl ? new URL(`https://${credential.enterpriseUrl.replace(/^https?:\/\//, "")}`).hostname : "github.com";
+	const response = await fetch(`https://api.${domain}/copilot_internal/v2/token`, {
+		headers: { Accept: "application/json", Authorization: `Bearer ${credential.refresh}`, ...COPILOT_HEADERS },
+	});
+	const body: unknown = await response.json().catch(() => undefined);
+	if (!response.ok || !isRecord(body) || typeof body.token !== "string") {
+		throw new Error(`Copilot token refresh failed with HTTP ${response.status}. Open Pi once to refresh the login.`);
+	}
+	return body.token;
+}
+
+function baseUrlOf(token: string, enterpriseUrl: string | undefined): string {
+	const proxy = /proxy-ep=([^;]+)/.exec(token)?.[1];
+	if (proxy) return `https://${proxy.replace(/^proxy\./, "api.")}`;
+	if (enterpriseUrl) return `https://copilot-api.${enterpriseUrl.replace(/^https?:\/\//, "")}`;
+	return "https://api.individual.githubcopilot.com";
+}
+
+// Keeps the shape of a response and drops anything that could be a credential.
+function redact(value: unknown): unknown {
+	if (Array.isArray(value)) return value.map(redact);
+	if (!isRecord(value)) return value;
+	return Object.fromEntries(
+		Object.entries(value).map(([key, item]) => [key, /token|secret|authorization/i.test(key) ? "<redacted>" : redact(item)]),
+	);
+}
+
+async function call(
+	base: string,
+	token: string,
+	path: string,
+	init: { method?: string; body?: unknown; apiVersion?: string; headers?: Record<string, string> } = {},
+): Promise<{ status: number; ms: number; body: unknown; headers: Record<string, string> }> {
+	const started = Date.now();
+	const response = await fetch(new URL(path, base), {
+		method: init.method ?? (init.body === undefined ? "GET" : "POST"),
+		headers: {
+			...COPILOT_HEADERS,
+			Accept: "application/json",
+			"Content-Type": "application/json",
+			Authorization: `Bearer ${token}`,
+			"X-GitHub-Api-Version": init.apiVersion ?? FUSION_API_VERSION,
+			...init.headers,
+		},
+		body: init.body === undefined ? undefined : JSON.stringify(init.body),
+		redirect: "error",
+		signal: AbortSignal.timeout(60_000),
+	});
+	const text = await response.text();
+	let body: unknown = text.slice(0, 2_000);
+	try {
+		body = JSON.parse(text);
+	} catch {}
+	const headers = Object.fromEntries(
+		[...response.headers].filter(([name]) => /cost|bill|quota|fusion|auto|premium|usage|request-id/i.test(name)),
+	);
+	return { status: response.status, ms: Date.now() - started, body, headers };
+}
+
+type CatalogModel = { id: string; endpoints: string[]; billing: unknown; picker: unknown; policy: unknown };
+
+function readCatalog(body: unknown): CatalogModel[] {
+	const data = isRecord(body) && Array.isArray(body.data) ? body.data : [];
+	return data.filter(isRecord).map((model) => ({
+		id: String(model.id),
+		endpoints: Array.isArray(model.supported_endpoints) ? model.supported_endpoints.map(String) : [],
+		billing: model.billing,
+		picker: model.model_picker_enabled,
+		policy: isRecord(model.policy) ? model.policy.state : undefined,
+	}));
+}
+
+// The extension's rule: a model that lists only /chat/completions runs there, a model that lists ws:/responses runs
+// on its -ws entry, and anything else (such as /chat/completions plus /responses without ws) is out of reach.
+function reachable(model: CatalogModel): "chat" | "ws" | undefined {
+	if (model.endpoints.includes("ws:/responses")) return "ws";
+	if (model.endpoints.includes("/chat/completions") && !model.endpoints.some((e) => e.includes("/responses"))) return "chat";
+	return undefined;
+}
+
+function summarizeRoute(result: Awaited<ReturnType<typeof call>>) {
+	const body = isRecord(result.body) ? result.body : undefined;
+	const selected = body && isRecord(body.selected_model) ? body.selected_model : undefined;
+	return {
+		status: result.status,
+		ms: result.ms,
+		headers: result.headers,
+		keys: body ? Object.keys(body) : undefined,
+		selectedModel: selected?.id ?? body?.selected_model,
+		selectedBilling: selected?.billing,
+		discountedCosts: body?.discounted_costs,
+		hydraScores: body?.hydra_scores,
+		availableModels: body?.available_models,
+		expiresAt: body?.expires_at,
+		other: body
+			? redact(
+					Object.fromEntries(
+						Object.entries(body).filter(
+							([key]) =>
+								!["selected_model", "discounted_costs", "hydra_scores", "available_models", "expires_at", "session_token"].includes(key),
+						),
+					),
+				)
+			: redact(result.body),
+	};
+}
+
+async function main() {
+	const credential = loadCredential();
+	const token = await freshToken(credential);
+	const base = baseUrlOf(token, credential.enterpriseUrl);
+	report.provider = credential.provider;
+	report.host = new URL(base).host;
+
+	// 1. Catalog: billing fields per model, including any auto_discount VS Code reads.
+	const models = await call(base, token, "/models", { apiVersion: "2026-06-01" });
+	const catalog = readCatalog(models.body);
+	report.catalog = {
+		status: models.status,
+		models: catalog.map((model) => ({ ...model, reach: reachable(model) ?? "none" })),
+	};
+	const reach = catalog.filter((model) => reachable(model) && model.picker !== false && model.policy !== "disabled");
+	const reachIds = reach.map((model) => model.id);
+
+	// 2. POST /auto per tier. Routing only; no model runs.
+	const tokens = new Map<string, string>();
+	const routes: Json = {};
+	const variants: [string, Json][] = [
+		["balance+fusion", { tier: "balance", fusion: true }],
+		["intelligence+fusion", { tier: "intelligence", fusion: true }],
+		["efficiency+fusion", { tier: "efficiency", fusion: true }],
+		["fast+fusion", { tier: "fast", fusion: true }],
+		["intelligence", { tier: "intelligence" }],
+		["balance+fusion+available_models", { tier: "balance", fusion: true, available_models: reachIds }],
+	];
+	for (const [name, extra] of variants) {
+		const result = await call(base, token, "/auto", { body: { prompt: PROMPT, ...extra } });
+		routes[name] = summarizeRoute(result);
+		if (isRecord(result.body) && typeof result.body.session_token === "string") tokens.set(name, result.body.session_token);
+	}
+	report.auto = routes;
+
+	// 3. POST /models/session and /models/session/intent with only the models this provider reaches.
+	const session = await call(base, token, "/models/session", {
+		body: { auto_mode: { model_hints: ["auto"] } },
+		headers: { "X-Initiator": "user", "Openai-Intent": "conversation-edits" },
+	});
+	const sessionBody = isRecord(session.body) ? session.body : undefined;
+	report.modelsSession = summarizeRoute(session);
+	let intentPick: string | undefined;
+	if (sessionBody && typeof sessionBody.session_token === "string") {
+		tokens.set("models/session", sessionBody.session_token);
+		const pool = Array.isArray(sessionBody.available_models) ? sessionBody.available_models.map(String) : [];
+		const offered = pool.filter((id) => reachIds.includes(id));
+		report.sessionPool = { pool, unreachable: pool.filter((id) => !reachIds.includes(id)), offered };
+		const intent = await call(base, token, "/models/session/intent", {
+			body: { prompt: PROMPT, available_models: offered, turn_number: 1, prompt_char_count: PROMPT.length },
+			headers: { "Copilot-Session-Token": sessionBody.session_token, "X-Initiator": "user" },
+		});
+		report.intent = { status: intent.status, ms: intent.ms, body: redact(intent.body) };
+		if (isRecord(intent.body)) {
+			const candidates = Array.isArray(intent.body.candidate_models) ? intent.body.candidate_models.map(String) : [];
+			intentPick = candidates.find((id) => reachIds.includes(id));
+			report.intentPick = intentPick ?? null;
+			report.intentRespectsOffer = candidates.every((id) => offered.includes(id));
+		}
+	}
+
+	// 4. Optional billed requests: one short request per session token, on the model each route picked.
+	if (bill) {
+		const runs: Json[] = [];
+		const routeModel = (name: string) => {
+			const route = routes[name];
+			return isRecord(route) && typeof route.selectedModel === "string" ? route.selectedModel : undefined;
+		};
+		const plan: [string, string | undefined][] = [
+			["balance+fusion", routeModel("balance+fusion")],
+			["intelligence+fusion", routeModel("intelligence+fusion")],
+			["models/session", intentPick],
+		];
+		for (const [name, modelId] of plan) {
+			const sessionToken = tokens.get(name);
+			const model = catalog.find((entry) => entry.id === modelId);
+			if (!sessionToken || !model) {
+				runs.push({ route: name, model: modelId ?? null, skipped: "no token or no model" });
+				continue;
+			}
+			const headers = { "Copilot-Session-Token": sessionToken, "X-Initiator": "user", "Openai-Intent": "conversation-edits" };
+			const chat = model.endpoints.includes("/chat/completions");
+			const at = new Date().toISOString();
+			const result = chat
+				? await call(base, token, "/chat/completions", {
+						body: { model: model.id, messages: [{ role: "user", content: BILL_PROMPT }], stream: false },
+						headers,
+					})
+				: await call(base, token, "/responses", {
+						body: { model: model.id, input: BILL_PROMPT, stream: false, reasoning: { effort: "low" } },
+						headers,
+					});
+			const body = isRecord(result.body) ? result.body : undefined;
+			runs.push({
+				route: name,
+				model: model.id,
+				path: chat ? "/chat/completions" : "/responses",
+				at,
+				status: result.status,
+				headers: result.headers,
+				usage: body?.usage,
+				keys: body ? Object.keys(body) : undefined,
+				error: result.status >= 400 ? redact(result.body) : undefined,
+			});
+		}
+		report.billed = runs;
+	}
+
+	report.finishedAt = new Date().toISOString();
+	console.log(JSON.stringify(report, null, "\t"));
+}
+
+main().catch((error: unknown) => {
+	report.error = error instanceof Error ? error.message : String(error);
+	console.log(JSON.stringify(report, null, "\t"));
+	process.exitCode = 1;
+});
