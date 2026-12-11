@@ -12,6 +12,7 @@ import {
 	type Model,
 	type ModelCost,
 	type ModelCostRates,
+	type ModelThinkingLevel,
 	type OAuthAuth,
 	type OAuthCredential,
 	type OpenAICompletionsOptions,
@@ -68,6 +69,7 @@ const PI_IMAGE_MAX_BYTES = 4_718_592;
 const LONG_CONTEXT_RANK = 1;
 
 const EFFORT_LEVELS = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
+const THINKING_LEVELS: readonly ModelThinkingLevel[] = ["off", ...EFFORT_LEVELS];
 
 const NO_FUSION_MODEL =
 	"Copilot Fusion needs a Copilot model this provider can reach, and this login allows none. Pick another model.";
@@ -98,7 +100,15 @@ export default function (pi: ExtensionAPI) {
 		liveRoute: (sessionId) => efforts.map(({ router }) => router.liveRoute(sessionId)).find(Boolean),
 	});
 	const registerFusion = () => {
-		for (const { effort, router } of efforts) pi.registerVirtualModel(fusionModel(provider, router, limits, effort));
+		for (const { effort, router } of efforts) {
+			pi.registerVirtualModel(fusionModel(provider, router, limits, effort, savedLevel));
+		}
+	};
+	// The level saved for a model with Ctrl+S in /thinking, read at each route so a change applies at once.
+	const savedLevel = (model: Model<Api>): ModelThinkingLevel | undefined => {
+		// An older Pi without getSettings keeps the level selected for Fusion.
+		const level = pi.getSettings?.().modelThinkingLevels?.[`${model.provider}/${model.id}`];
+		return THINKING_LEVELS.find((known) => known === level);
 	};
 	let limits = provider.fusionLimits();
 	pi.registerProvider({
@@ -376,6 +386,7 @@ function fusionModel(
 	fusion: FusionRouter,
 	limits: FusionLimits,
 	effort: FusionEffort,
+	savedLevel: (model: Model<Api>) => ModelThinkingLevel | undefined,
 ): ExtensionVirtualModel {
 	const webSocket = plainWebSocketModels(provider.getModels());
 	return {
@@ -386,9 +397,13 @@ function fusionModel(
 		...limits,
 		async route(request, ctx) {
 			const sessionId = ctx.sessionManager.getSessionId();
+			// The level saved for the routed model wins over the one selected for Fusion, as when that model is picked.
 			// Pi clamps the level again against its catalog entry, which for a converted model has Pi's built-in levels
 			// and not the ones Copilot declares, so the level is clamped here against the entry as a request sees it.
-			const routed = (model: Model<Api>) => ({ model, thinkingLevel: clampThinkingLevel(model, request.thinkingLevel) });
+			const routed = (model: Model<Api>) => ({
+				model,
+				thinkingLevel: clampThinkingLevel(model, savedLevel(model) ?? request.thinkingLevel),
+			});
 			if (request.reason === "direct") {
 				const live = fusion.liveRoute(sessionId);
 				const model = (live && provider.fusionModel(live)) ?? request.previous?.model;

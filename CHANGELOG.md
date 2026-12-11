@@ -7,6 +7,12 @@
 - The footer line now adds what the session's replies cost, such as `Copilot premium requests unlimited · 0.02 AIU this session`, from the `copilot_usage.total_nano_aiu` that Copilot lists on each Chat Completions reply and on the WebSocket's `response.completed` frame. Until now an account without a fixed allowance saw the same line for the whole session. Measured on December 11, 2026, directly against the API with Pi's credential on a Copilot Business account billed by token: the WebSocket frame reported an unlimited allowance (`entitlement: "-1"`, 100% left) and 22225000 nano AIU for a short reply, and Chat Completions replies on `gemini-4-neon` carried no quota header. The footer is checked offline against Pi 1.9.1 with that frame by the test `an account without a fixed allowance sees what each session's replies cost move with every reply`. See [Allowance and error hints](README.md#allowance-and-error-hints).
 - Each Chat Completions chunk is read for `copilot_quota_snapshots` too, in case Copilot sends them there; a new session shows its own cost, or clears the line.
 
+## [0.16.1]
+
+### Fixed
+
+- A `fusion` request now uses the thinking level saved for the routed entry in Pi's `modelThinkingLevels` setting (`Ctrl+S` in `/thinking`), such as `github-copilot-compat/gpt-6-luna-ws`, instead of the level picked for `fusion`. Until now the saved level was ignored, because Pi applies it only when you pick that entry. A routed entry with no saved level keeps `fusion`'s level, and a Chat Completions entry still moves the level to the nearest one Copilot declares. Shown offline against Pi 1.9.1 by the tests `a route uses the level saved for the routed model, and Fusion's level for a model with none`, `a saved level that is not a Pi level, or saved for another provider's model, leaves Fusion's level` and `a level saved for a Chat Completions model moves to the nearest level Copilot declares for it`; not checked on a live account. See [Copilot Fusion](README.md#copilot-fusion).
+
 ## [0.16.0]
 
 ### Added
