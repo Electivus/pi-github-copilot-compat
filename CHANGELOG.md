@@ -6,6 +6,20 @@
 
 - A `-ws` model keeps its WebSocket open between the requests of a Pi session, and a request that continues the previous one sends only its new items with `previous_response_id`, as Pi's Codex WebSocket does. A request that changes the earlier transcript or its settings sends its whole input, and a continued request that Copilot refuses before any output goes out again whole on a new socket. See [Connection reuse on WebSocket models](README.md#connection-reuse-on-websocket-models). Checked offline against Pi 1.9.1 with a made-up socket; not yet checked on a live account.
 
+## [0.11.2]
+
+### Fixed
+
+- A `fusion` session now routes again five minutes before its session token expires, as VS Code does, so a long request that starts near the end of the 24 hours does not outlive the token. Until now it routed again only once the token had expired. A request that does not route, such as a compaction summary, keeps the old token until it expires. Shown by the test `a session routes again five minutes before its token expires, and the old token stays live until it expires`. See [Copilot Fusion](README.md#copilot-fusion).
+- The routing request sends `has_image` when any user message or tool result in the request has an image. Until now it looked only at the last user message. A session routed without an image routes again with `has_image` when a later request brings one, unless the model `/auto` returned says it reads images; if that routing request fails, the session keeps its model. Shown by the tests that start with `a turn that brings an image` and by `when the routing call for an image fails, the session keeps its route`.
+- When the credential's catalog does not allow the routed model, the extension now reads the endpoints of the model `/auto` returns and runs the session on the matching `-ws` or Chat Completions entry, as VS Code falls back to that model. Shown by the tests that start with `a pick the login's catalog does not list`, with made-up `/auto` answers. All three were checked offline against Pi 1.9.1, not on a live account, and whether `/auto` returns `supported_endpoints` and `capabilities` for every pick was not measured.
+
+## [0.11.1]
+
+### Fixed
+
+- A token refresh no longer empties the model picker when Copilot's `/models` catalog times out, fails on the network, answers HTTP 429 or 5xx, or sends a body that is not a catalog. The credential keeps the lists and limits it had until the next refresh, and the picker still offers only models that the refresh's own model list allows. Until now any such failure dropped every model until the next refresh. HTTP 401 or 403 still drops them. After HTTP 429 the extension retries once when `Retry-After` asks for at most 5 seconds. Checked offline against Pi 1.9.1 by the tests `a refresh keeps the lists when the catalog fails for a reason other than access` and `a refresh retries the catalog once after HTTP 429`, not on a live account. See [How it works](README.md#how-it-works).
+
 ## [0.11.0]
 
 ### Changed
