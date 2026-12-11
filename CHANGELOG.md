@@ -1,10 +1,16 @@
 # Changelog
 
-## [0.16.1]
+## [0.16.2]
 
 ### Changed
 
 - Each `-ws` entry now declares a 30-minute prompt cache lifetime under short retention, up from 5 minutes, so Pi warms its cache every 27 minutes instead of every 4.5. Measured on a Copilot Business account on December 11, 2026, through Pi 1.9.1, on `gpt-6-luna-ws`, in two samples one interval each: a repeated 31,500-token prompt was read from the cache after 30 minutes and written again after 45. A session warmed with Pi's own options at 27, 54 and 81 minutes still read the whole prompt at 90 minutes, and one without warms wrote it again. See [Cache warming](README.md#cache-warming).
+
+## [0.16.1]
+
+### Fixed
+
+- A `fusion` request now uses the thinking level saved for the routed entry in Pi's `modelThinkingLevels` setting (`Ctrl+S` in `/thinking`), such as `github-copilot-compat/gpt-6-luna-ws`, instead of the level picked for `fusion`. Until now the saved level was ignored, because Pi applies it only when you pick that entry. A routed entry with no saved level keeps `fusion`'s level, and a Chat Completions entry still moves the level to the nearest one Copilot declares. Shown offline against Pi 1.9.1 by the tests `a route uses the level saved for the routed model, and Fusion's level for a model with none`, `a saved level that is not a Pi level, or saved for another provider's model, leaves Fusion's level` and `a level saved for a Chat Completions model moves to the nearest level Copilot declares for it`; not checked on a live account. See [Copilot Fusion](README.md#copilot-fusion).
 
 ## [0.16.0]
 
