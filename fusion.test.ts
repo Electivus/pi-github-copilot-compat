@@ -55,9 +55,9 @@ function fakeCredential(overrides?: Partial<OAuthCredential>): OAuthCredential {
 	};
 }
 
-function selection(modelId: string, sessionToken: string, expiresAt = Date.now() + day) {
+function selection(modelId: string, sessionToken: string, expiresAt = Date.now() + day, model: object = {}) {
 	return Response.json({
-		selected_model: { id: modelId },
+		selected_model: { id: modelId, ...model },
 		session_token: sessionToken,
 		expires_at: expiresAt / 1_000,
 		selection_reason: "fake",
@@ -355,6 +355,34 @@ test("a session routes once, concurrent first requests share the call, and an ex
 	assert.equal(sockets.at(-1)?.headers.get("Copilot-Session-Token"), "renewed-token");
 });
 
+test("a session routes again five minutes before its token expires, and the old token stays live until it expires", async (t) => {
+	t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+	const { ask, route, send, routing, answers, runs } = await harness(t);
+	const minute = 60 * 1_000;
+	answers.push(() => selection(routed, "first-token"));
+	stopped(await ask(userAsks("First"), "session"));
+
+	t.mock.timers.tick(day - 5 * minute - 1);
+	stopped(await ask(userAsks("Second"), "session", { reason: "continuation" }));
+	assert.equal(routing.length, 1);
+
+	t.mock.timers.tick(1);
+	const direct = await route(userAsks("Summarize"), "session", { reason: "direct" });
+	assert.equal(direct.model.id, `${routed}-ws`);
+	stopped(await send(direct.model.id, userAsks("Summarize"), "session"));
+	assert.equal(routing.length, 1);
+
+	answers.push(() => selection(routed, "renewed-token"));
+	stopped(await ask(userAsks("Third"), "session", { reason: "continuation" }));
+	assert.equal(routing.length, 2);
+	assert.deepEqual(runs(), [
+		[routed, "first-token"],
+		[routed, "first-token"],
+		[routed, "first-token"],
+		[routed, "renewed-token"],
+	]);
+});
+
 test("a model the provider cannot reach fails the route with an error that names it, and the next request routes again", async (t) => {
 	const { route, ask, routing, answers, sockets } = await harness(t);
 	answers.push(() => selection(unreachable, "unusable-token"));
@@ -433,6 +461,37 @@ for (const [row, overrides, pick, entry] of reachability) {
 		assert.equal(chosen.model.id, entry);
 		stopped(await send(chosen.model.id, userAsks("Hello"), "session"));
 		assert.equal(routing.length, 1);
+		assert.deepEqual(runs(), [[pick, "fake-session-token"]]);
+	});
+}
+
+const fromAuto: [row: string, credential: Partial<OAuthCredential>, pick: string, model: object, entry: string | undefined][] = [
+	["lists ws:/responses", { webSocketModelIds: [routed] }, other, { supported_endpoints: ["/responses", "ws:/responses"] }, `${other}-ws`],
+	["lists /chat/completions only", { chatCompletionsModelIds: [opus] }, claude, { supported_endpoints: ["/chat/completions"] }, claude],
+	["lists /chat/completions and /responses", {}, unreachable, { supported_endpoints: ["/chat/completions", "/responses"] }, undefined],
+	[
+		"lists ws:/responses but takes no tool calls",
+		{ webSocketModelIds: [routed] },
+		other,
+		{ supported_endpoints: ["ws:/responses"], capabilities: { supports: { tool_calls: false } } },
+		undefined,
+	],
+	["sends no endpoints", { webSocketModelIds: [routed] }, other, {}, undefined],
+];
+
+for (const [row, overrides, pick, model, entry] of fromAuto) {
+	test(`a pick the login's catalog does not list, whose model from /auto ${row}, runs on ${entry ?? "nothing"}`, async (t) => {
+		const { route, send, answers, runs } = await harness(t, { credential: fakeCredential(overrides) });
+		answers.push(() => selection(pick, "fake-session-token", Date.now() + day, model));
+		if (entry === undefined) {
+			await assert.rejects(route(userAsks("Hello"), "session"), new RegExp(`Copilot Fusion picked ${pick}`));
+			return;
+		}
+		const chosen = await route(userAsks("Hello"), "session");
+		assert.equal(chosen.model.id, entry);
+		stopped(await send(chosen.model.id, userAsks("Hello"), "session"));
+		const direct = await route(userAsks("Summarize"), "session", { reason: "direct" });
+		assert.equal(direct.model.id, entry);
 		assert.deepEqual(runs(), [[pick, "fake-session-token"]]);
 	});
 }
@@ -627,7 +686,94 @@ test("the routing prompt is the last user message's text, capped at 2,000 charac
 		},
 		"two",
 	);
-	assert.deepEqual(routing[1].body, { prompt: "Short", tier: "balance", fusion: true });
+	// The earlier image goes with the request, so the routing call says the session has one.
+	assert.deepEqual(routing[1].body, { prompt: "Short", tier: "balance", fusion: true, has_image: true });
+
+	answers.push(() => selection(routed, "fake-session-token"));
+	await route(
+		{
+			messages: [
+				{ role: "user", content: "Read the screenshot", timestamp: 0 },
+				{ role: "toolResult", toolCallId: "call", toolName: "read", content: [image], isError: false, timestamp: 1 },
+			],
+		},
+		"three",
+	);
+	assert.deepEqual(routing[2].body, { prompt: "Read the screenshot", tier: "balance", fusion: true, has_image: true });
+});
+
+const withImage = (text: string): Context => ({
+	messages: [
+		{ role: "user", content: text, timestamp: 0 },
+		{
+			role: "toolResult",
+			toolCallId: "call",
+			toolName: "read",
+			content: [{ type: "image", data: "AAAA", mimeType: "image/png" }],
+			isError: false,
+			timestamp: 1,
+		},
+	],
+});
+
+test("a turn that brings an image routes a session routed without one again, with has_image, once", async (t) => {
+	const { ask, routing, answers, runs } = await harness(t);
+	answers.push(() => selection(other, "text-token"));
+	stopped(await ask(userAsks("Hello"), "session"));
+	answers.push(() => selection(routed, "image-token"));
+	stopped(await ask(withImage("Look"), "session", { reason: "continuation" }));
+	stopped(await ask(withImage("Again"), "session", { reason: "continuation" }));
+	assert.deepEqual(
+		routing.map(({ body }) => body),
+		[
+			{ prompt: "Hello", tier: "balance", fusion: true },
+			{ prompt: "Look", tier: "balance", fusion: true, has_image: true },
+		],
+	);
+	assert.deepEqual(runs(), [
+		[other, "text-token"],
+		[routed, "image-token"],
+		[routed, "image-token"],
+	]);
+});
+
+test("a turn that brings an image keeps a route whose model /auto says reads images", async (t) => {
+	const { ask, routing, answers, runs } = await harness(t);
+	answers.push(() => selection(other, "text-token", Date.now() + day, { capabilities: { supports: { vision: true } } }));
+	stopped(await ask(userAsks("Hello"), "session"));
+	stopped(await ask(withImage("Look"), "session", { reason: "continuation" }));
+	assert.equal(routing.length, 1);
+	assert.deepEqual(runs(), [
+		[other, "text-token"],
+		[other, "text-token"],
+	]);
+});
+
+test("a route chosen with an image whose model /auto says reads none routes again on the next turn with one", async (t) => {
+	const { ask, routing, answers, runs } = await harness(t);
+	const blind = { capabilities: { supports: { vision: false } } };
+	answers.push(() => selection(other, "blind-token", Date.now() + day, blind));
+	stopped(await ask(withImage("Look"), "session"));
+	answers.push(() => selection(routed, "image-token"));
+	stopped(await ask(withImage("Again"), "session", { reason: "continuation" }));
+	assert.equal(routing.length, 2);
+	assert.deepEqual(runs(), [
+		[other, "blind-token"],
+		[routed, "image-token"],
+	]);
+});
+
+test("when the routing call for an image fails, the session keeps its route", async (t) => {
+	const { ask, routing, answers, runs } = await harness(t);
+	answers.push(() => selection(other, "text-token"));
+	stopped(await ask(userAsks("Hello"), "session"));
+	answers.push(() => new Response("fake outage", { status: 503 }));
+	stopped(await ask(withImage("Look"), "session", { reason: "continuation" }));
+	assert.equal(routing.length, 2);
+	assert.deepEqual(runs(), [
+		[other, "text-token"],
+		[other, "text-token"],
+	]);
 });
 
 test("a direct request with a live route returns the route's model with no routing call", async (t) => {

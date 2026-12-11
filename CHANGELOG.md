@@ -7,6 +7,14 @@
 - Pi's footer shows the Copilot premium request allowance while a model of this provider is selected, such as `Copilot 58.3% of 300 premium requests left · resets 2027-01-01`. It comes from the `x-quota-snapshot-*` header of a Chat Completions reply and from `copilot_quota_snapshots` on the WebSocket's `response.completed` frame, the formats VS Code's Copilot Chat reads. Usage extensions for Pi filter on the native `github-copilot` provider, so they never showed it for this one. Checked offline against Pi 1.9.1 with made-up values by the tests in `quota.test.ts`; not checked on a live account. See [Allowance and error hints](README.md#allowance-and-error-hints).
 - A Chat Completions error with HTTP 401, 402, 403 or 429 gets a line that says what to do: sign in again, wait for the monthly reset or allow paid premium requests, check the plan and model policy, or wait. The test `a hint never changes whether Pi retries or compacts after the error` checks that Pi's retry and compaction decisions stay the same with the hint. WebSocket errors get no hint.
 
+## [0.11.2]
+
+### Fixed
+
+- A `fusion` session now routes again five minutes before its session token expires, as VS Code does, so a long request that starts near the end of the 24 hours does not outlive the token. Until now it routed again only once the token had expired. A request that does not route, such as a compaction summary, keeps the old token until it expires. Shown by the test `a session routes again five minutes before its token expires, and the old token stays live until it expires`. See [Copilot Fusion](README.md#copilot-fusion).
+- The routing request sends `has_image` when any user message or tool result in the request has an image. Until now it looked only at the last user message. A session routed without an image routes again with `has_image` when a later request brings one, unless the model `/auto` returned says it reads images; if that routing request fails, the session keeps its model. Shown by the tests that start with `a turn that brings an image` and by `when the routing call for an image fails, the session keeps its route`.
+- When the credential's catalog does not allow the routed model, the extension now reads the endpoints of the model `/auto` returns and runs the session on the matching `-ws` or Chat Completions entry, as VS Code falls back to that model. Shown by the tests that start with `a pick the login's catalog does not list`, with made-up `/auto` answers. All three were checked offline against Pi 1.9.1, not on a live account, and whether `/auto` returns `supported_endpoints` and `capabilities` for every pick was not measured.
+
 ## [0.11.1]
 
 ### Fixed
