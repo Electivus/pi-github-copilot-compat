@@ -223,7 +223,7 @@ Copilot reports the account's premium request allowance with each reply: in an `
 Copilot 58.3% of 300 premium requests left · resets 2027-01-01 · 1.52 AIU this session
 ```
 
-The cost is the sum of `total_nano_aiu` over the session's replies, in AIU (10^9 nano AIU), and starts at zero in each session. The line turns to the warning color at 10% or less, and clears when you select another provider's model. A reply without a valid snapshot keeps the last allowance.
+The cost is the sum of `total_nano_aiu` over the replies a session got since Pi started, in AIU (10^9 nano AIU). It is kept in memory only, so a session resumed after Pi restarts counts from zero again. The line turns to the warning color at 10% or less, and clears when you select another provider's model. A reply without a valid snapshot keeps the last allowance.
 
 An account without a fixed allowance never moves the first part. Measured on December 11, 2026, directly against the API with Pi's credential on a Copilot Business account billed by token: the WebSocket's `response.completed` frame carried `copilot_quota_snapshots` with `entitlement: "-1"` and `percent_remaining: 100` and a `copilot_usage.total_nano_aiu` of 22225000 for a short reply, and two Chat Completions replies on `gemini-4-neon` carried no `x-quota-snapshot-*` header. On such an account the line reads `Copilot premium requests unlimited · 0.02 AIU this session`, and only the cost moves. The footer itself is checked offline against Pi 1.9.1 by the tests in `quota.test.ts`, with that frame.
 
