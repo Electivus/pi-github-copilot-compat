@@ -23,6 +23,9 @@ const COPILOT_HEADERS = {
 const FUSION_API_VERSION = "2026-09-21";
 const PROMPT =
 	"Refactor this TypeScript function to use async/await and add error handling: function load(u) { return fetch(u).then(r => r.json()); }";
+// A prompt that asks for more reasoning, to see whether the tiers pick differently when the task is harder.
+const HARD_PROMPT =
+	"Design a lock-free multi-producer multi-consumer queue in Rust with bounded capacity, prove it linearizable, analyze ABA hazards under weak memory ordering, and give a full implementation with loom tests.";
 const BILL_PROMPT = "Reply with the single word OK.";
 
 type Json = Record<string, unknown>;
@@ -254,6 +257,9 @@ async function main() {
 		["fast+fusion", { tier: "fast", fusion: true }],
 		["intelligence", { tier: "intelligence" }],
 		["balance+fusion+available_models", { tier: "balance", fusion: true, available_models: reachIds }],
+		["hard:balance+fusion", { tier: "balance", fusion: true, prompt: HARD_PROMPT }],
+		["hard:intelligence+fusion", { tier: "intelligence", fusion: true, prompt: HARD_PROMPT }],
+		["hard:fast+fusion", { tier: "fast", fusion: true, prompt: HARD_PROMPT }],
 	];
 	for (const [name, extra] of variants) {
 		const result = await call(base, token, "/auto", { body: { prompt: PROMPT, ...extra } });
