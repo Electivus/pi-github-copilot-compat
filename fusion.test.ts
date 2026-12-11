@@ -65,7 +65,7 @@ function selection(modelId: string, sessionToken: string, expiresAt = Date.now()
 	});
 }
 
-function load() {
+function load(settings: Record<string, unknown> = {}) {
 	const providers: Provider[] = [];
 	const virtualModels: ExtensionVirtualModel[] = [];
 	const handlers: { event: string; handler: Handler }[] = [];
@@ -73,6 +73,7 @@ function load() {
 		registerProvider: (provider: Provider) => providers.push(provider),
 		registerVirtualModel: (model: ExtensionVirtualModel) => virtualModels.push(model),
 		on: (event: string, handler: Handler) => handlers.push({ event, handler }),
+		getSettings: () => structuredClone(settings),
 	};
 	extension(pi as unknown as ExtensionAPI);
 	return { providers, virtualModels, handlers };
@@ -85,8 +86,11 @@ type RouteOptions = {
 	signal?: AbortSignal;
 };
 
-async function harness(t: TestContext, { credential = fakeCredential(), effort = "fusion" } = {}) {
-	const { providers, virtualModels, handlers } = load();
+async function harness(
+	t: TestContext,
+	{ credential = fakeCredential(), effort = "fusion", settings = {} as Record<string, unknown> } = {},
+) {
+	const { providers, virtualModels, handlers } = load(settings);
 	const [provider] = providers;
 	const fusion = virtualModels.find(({ id }) => id === effort);
 	assert.ok(provider && fusion);
@@ -581,6 +585,57 @@ for (const [declared, levels] of levelCases) {
 		);
 	});
 }
+
+test("a route uses the level saved for the routed model, and Fusion's level for a model with none", async (t) => {
+	const settings = { modelThinkingLevels: { [`github-copilot-compat/${routed}-ws`]: "low" } };
+	const { route, answers, catalogModel } = await harness(t, { settings });
+	answers.push(() => selection(routed, "routed-token"));
+	const chosen = await route(userAsks("Hello"), "routed", { thinkingLevel: "xhigh" });
+	assert.equal(chosen.model.id, `${routed}-ws`);
+	assert.equal(chosen.thinkingLevel, "low");
+	const direct = await route(userAsks("Summarize"), "routed", { reason: "direct", thinkingLevel: "xhigh" });
+	assert.equal(direct.thinkingLevel, "low");
+	const previous = await route(userAsks("Summarize"), "none", {
+		reason: "direct",
+		thinkingLevel: "xhigh",
+		previous: catalogModel(`${routed}-ws`),
+	});
+	assert.equal(previous.thinkingLevel, "low");
+
+	settings.modelThinkingLevels[`github-copilot-compat/${routed}-ws`] = "high";
+	const changed = await route(userAsks("Again"), "routed", { thinkingLevel: "xhigh" });
+	assert.equal(changed.thinkingLevel, "high");
+
+	answers.push(() => selection(other, "other-token"));
+	const unsaved = await route(userAsks("Hello"), "other", { thinkingLevel: "xhigh" });
+	assert.equal(unsaved.model.id, `${other}-ws`);
+	assert.equal(unsaved.thinkingLevel, "xhigh");
+});
+
+test("a saved level that is not a Pi level, or saved for another provider's model, leaves Fusion's level", async (t) => {
+	const settings = {
+		modelThinkingLevels: { [`github-copilot-compat/${routed}-ws`]: "turbo", [`github-copilot/${other}`]: "low" },
+	};
+	const { route, answers } = await harness(t, { settings });
+	answers.push(() => selection(routed, "routed-token"));
+	assert.equal((await route(userAsks("Hello"), "routed", { thinkingLevel: "high" })).thinkingLevel, "high");
+	answers.push(() => selection(other, "other-token"));
+	assert.equal((await route(userAsks("Hello"), "other", { thinkingLevel: "high" })).thinkingLevel, "high");
+});
+
+test("a level saved for a Chat Completions model moves to the nearest level Copilot declares for it", async (t) => {
+	const credential = fakeCredential({
+		availableModelIds: [other, routed, sonnet],
+		chatCompletionsModelIds: [sonnet],
+		reasoningEffortLevels: { [sonnet]: ["low", "high"] },
+	});
+	const settings = { modelThinkingLevels: { [`github-copilot-compat/${sonnet}`]: "medium" } };
+	const { route, answers } = await harness(t, { credential, settings });
+	answers.push(() => selection(sonnet, "fake-session-token"));
+	const chosen = await route(userAsks("Hello"), "session", { thinkingLevel: "minimal" });
+	assert.equal(chosen.model.id, sonnet);
+	assert.equal(chosen.thinkingLevel, "high");
+});
 
 test("a -ws route leaves Pi's level for the request unchanged", async (t) => {
 	const { route, answers, catalogModel } = await harness(t);
