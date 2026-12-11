@@ -101,6 +101,8 @@ The whole prompt budget leaves room for the reply inside the model's context win
 
 VS Code selects the whole window by default when the long context costs the same per token. This extension selects the smaller size anyway. A smaller window makes Pi compact earlier, so each request sends fewer tokens and costs less.
 
+Since 0.11.0 each `-long` entry has rank 1, which Pi 1.9.0 and newer read. A fuzzy `--model` pattern that matches both entries, such as `--model github-copilot-compat/opus-5.5`, then picks the plain one, and `/model` search lists the `-long` entry below it. Before, Pi picked the `-long` entry, whose ID sorts last. The offline test `a fuzzy model pattern picks a model's default size over its -long entry` in `test.ts` checks this against Pi 1.9.1. An exact ID such as `claude-opus-5.5-long` still selects the long entry.
+
 Some models also bill a request above the first tier at a higher rate, for the whole request. On Claude Haiku 5.5 that limit is 100,000 tokens and every rate is five times higher. The plain entry keeps Pi under that limit.
 
 A credential from a version before 0.5.0 has no catalog sizes. It keeps the earlier rule, which takes the limit from the price tiers in Pi's built-in catalog, until its next refresh or login. A session that was already open keeps its window until Pi starts again.
@@ -124,7 +126,7 @@ The extension does not read the catalog's `cache_write_1h_price`, which is twice
 
 The extension reads that list only from the last chunk that has a top-level `usage`. When the list has a `cache_write_1h` row whose `token_count` is a whole number of zero or more, the extension counts it as the reply's one-hour cache writes and computes Pi's cost estimate again. It moves out of the input count the one-hour writes that `usage.prompt_tokens_details.cache_write_tokens` does not already count, so the token total stays the same. When that number is larger than the input count, or when there is no such row or its count is not valid, Pi's figures stay as they were. Other rows in the list, such as `cache_write`, change nothing.
 
-When `cache_write_tokens` is present, the extension assumes that it includes the one-hour writes. That is an assumption, and the test below does not establish which writes Copilot puts in that number. The offline test `a one-hour cache write that Copilot lists in copilot_usage costs twice the input price` in `test.ts` sends made-up replies through Pi 1.8.0 and checks only that Pi's estimate follows these rules. It does not show what Copilot bills, nor how Chat Completions reports a five-minute write.
+When `cache_write_tokens` is present, the extension assumes that it includes the one-hour writes. That is an assumption, and the test below does not establish which writes Copilot puts in that number. The offline test `a one-hour cache write that Copilot lists in copilot_usage costs twice the input price` in `test.ts` sends made-up replies through Pi 1.9.1 and checks only that Pi's estimate follows these rules. It does not show what Copilot bills, nor how Chat Completions reports a five-minute write.
 
 Measured on a Copilot Business account in December 2026, against Pi 1.7.0's built-in catalog:
 
@@ -167,11 +169,23 @@ Pi warms a prompt cache only on a model that declares how long the cache lasts. 
 | `-ws` (Responses over WebSocket) | 5 minutes | none |
 | Gemini and other models Copilot serves on Chat Completions | none | none |
 
-The five minutes on `-ws` entries come from [OpenAI's prompt caching guide](https://developers.openai.com/api/docs/guides/prompt-caching), which says an in-memory entry typically stays for around 5 to 10 minutes of inactivity. They were not measured on Copilot. Pi sends the next warm at 90% of the lifetime, so if Copilot drops the entry sooner, a warm writes the prompt again at the cache write price instead of reading it.
+The five minutes on `-ws` entries are the low end of [OpenAI's prompt caching guide](https://developers.openai.com/api/docs/guides/prompt-caching), which says an in-memory entry typically stays for around 5 to 10 minutes of inactivity. Pi sends the next warm at 90% of the lifetime, so if Copilot dropped the entry sooner, a warm would write the prompt again at the cache write price instead of reading it.
+
+Measured on December 11, 2026 on `gpt-6-luna-ws` through Pi 1.8.0, with short retention, one run per interval. Each run sent a 31,500-token prompt, then the same prompt on a new WebSocket with the same session ID and no `previous_response_id`:
+
+| Second request after | Cache read | Cache write |
+| --- | --- | --- |
+| 15 s | 31,525 | 0 |
+| 270 s | 31,525 | 0 |
+| 330 s | 31,524 | 0 |
+| 600 s | 31,525 | 0 |
+| 270 s, sent with Pi's warm options | 31,526 | 0 |
+
+The warm returned 5 output tokens. The entry lasted at least 600 seconds without a warm, so this run does not show whether a warm extends it, nor where it expires.
 
 With long retention, Pi asks the Responses API for `prompt_cache_retention: "24h"`. OpenAI's guide says such an entry typically stays for around 30 minutes and up to 24 hours. Nothing measured says how Copilot treats that field, so the `-ws` entries declare no lifetime for long retention and Pi does not warm them under it.
 
-A warm on a `-ws` entry repeats the last request on a new WebSocket with the same `prompt_cache_key`, the same input and no `previous_response_id`. Pi raises its one-token output cap to 16, the Responses API's minimum, so a warm can bill up to 16 output tokens. The offline test `a WebSocket model declares a five-minute cache, and Pi's warm repeats its request with the same cache key` in `test.ts` checks this against Pi 1.8.0 with a fake socket. It does not show what Copilot caches or bills.
+A warm on a `-ws` entry repeats the last request on a new WebSocket with the same `prompt_cache_key`, the same input and no `previous_response_id`. Pi raises its one-token output cap to 16, the Responses API's minimum, so a warm can bill up to 16 output tokens. The offline test `a WebSocket model declares a five-minute cache, and Pi's warm repeats its request with the same cache key` in `test.ts` checks this against Pi 1.9.1 with a fake socket.
 
 Pi decides when to warm, and only when it expects to save at least USD 0.05, by its own estimate. Pi does not warm the requests of `fusion`, because Pi warms only requests on the model the session selected, and `fusion` routes each one to another model. Set `"cacheWarming": "off"` in Pi's global settings to turn warming off.
 
@@ -200,7 +214,7 @@ Measured the same day through Pi, with thinking at `high` and tools on: a `fusio
 
 `fusion` offers every thinking level. The level you pick moves to the next higher level the routed model supports, or to its highest level when none is higher. On a model converted to Chat Completions, such as Claude, the supported levels are the ones Copilot declares for it, as in [Reasoning effort](#reasoning-effort). So when Copilot declares `low` through `max`, `off` and `minimal` become `low`.
 
-Before the first reply, the routed model is not known yet, so `fusion` has the smallest context window and the smallest output limit among the `-ws` entries it can route to: those whose model your credential allows on `ws:/responses`. Each entry's context window and output limit come from Copilot's catalog for your account when the catalog lists that value, and otherwise from Pi's built-in catalog (see [Context size](#context-size) and [Output limit and prices](#output-limit-and-prices)). A refresh that changes them updates `fusion`, also in a session that already has it selected. Pi runs that refresh after a login as well, according to its code. When your credential allows no `-ws` model, `fusion` takes the smallest values among every `-ws` entry of this provider; when the catalog could not be read, those are Pi's built-in sizes. This was checked offline against Pi 1.8.0 with a made-up catalog, through the context usage of a session before its first reply and through repeated refreshes; it was not measured on a live account. After the first reply, Pi uses the routed model's context window for context usage and compaction.
+Before the first reply, the routed model is not known yet, so `fusion` has the smallest context window and the smallest output limit among the `-ws` entries it can route to: those whose model your credential allows on `ws:/responses`. Each entry's context window and output limit come from Copilot's catalog for your account when the catalog lists that value, and otherwise from Pi's built-in catalog (see [Context size](#context-size) and [Output limit and prices](#output-limit-and-prices)). A refresh that changes them updates `fusion`, also in a session that already has it selected. Pi runs that refresh after a login as well, according to its code. When your credential allows no `-ws` model, `fusion` takes the smallest values among every `-ws` entry of this provider; when the catalog could not be read, those are Pi's built-in sizes. This was checked offline against Pi 1.8.0, and again against Pi 1.9.1, with a made-up catalog, through the context usage of a session before its first reply and through repeated refreshes; it was not measured on a live account. After the first reply, Pi uses the routed model's context window for context usage and compaction.
 
 Pi lists `fusion` for any login of this provider, because a virtual model is available whenever its provider has credentials, according to Pi's documentation. When your credential allows no model that `fusion` can run on, a request on `fusion` ends with an error that says so.
 

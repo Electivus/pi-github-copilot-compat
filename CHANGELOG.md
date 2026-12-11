@@ -1,11 +1,20 @@
 # Changelog
 
-## [0.11.0]
+## [0.12.0]
 
 ### Added
 
-- Every `-ws` entry declares a five-minute prompt cache lifetime under short retention, so Pi's cache warming can keep its cache. Until now only Claude on Chat Completions declared one. The lifetime comes from OpenAI's documentation for the Responses API, not from a measurement on Copilot. Long retention declares none. See [Cache warming](README.md#cache-warming).
-- Checked offline against Pi 1.8.0 with a fake socket: a warm repeats the request with the same `prompt_cache_key` and input, and Pi sends it with `max_output_tokens` 16.
+- Every `-ws` entry declares a five-minute prompt cache lifetime under short retention, so Pi's cache warming can keep its cache. Until now only Claude on Chat Completions declared one. Long retention declares none. See [Cache warming](README.md#cache-warming).
+- The five minutes are a floor: measured on December 11, 2026 on `gpt-6-luna-ws`, one run per interval through Pi 1.8.0, a repeated 31,500-token prompt read the whole prompt from the cache after 15, 270, 330 and 600 seconds, and a warm sent with Pi's own warm options at 270 seconds read it too.
+- Checked offline against Pi 1.9.1 with a fake socket: a warm repeats the request with the same `prompt_cache_key` and input, and Pi sends it with `max_output_tokens` 16.
+
+## [0.11.0]
+
+### Changed
+
+- Built and tested against Pi 1.9.1 (`@earendil-works/pi-ai` and `@earendil-works/pi-coding-agent`), up from 1.8.0.
+- Each `-long` entry now has rank 1, a model field Pi added in 1.9.0. A fuzzy `--model` pattern that matches a model's plain and `-long` entries, such as `--model github-copilot-compat/opus-5.5`, now picks the plain entry with the recommended context size, and `/model` search lists the `-long` entry below it. Until now Pi picked the `-long` entry, whose ID sorts last. An exact ID still selects either entry. Older Pi versions ignore the rank. Checked offline against Pi 1.9.1 by the test `a fuzzy model pattern picks a model's default size over its -long entry`. See [Context size](README.md#context-size).
+- The picker no longer offers `claude-fable-5`, `gemini-3.8-flash`, `gemini-4-argon`, `kimi-k3` and `grok-4.6`. The extension offers only models in Pi's built-in GitHub Copilot catalog, and Pi 1.9.0 dropped these five from it. Pi's changelog does not say why. Shown by listing that catalog under Pi 1.8.0, 1.9.0 and 1.9.1; not checked on a live account.
 
 ## [0.10.2]
 
