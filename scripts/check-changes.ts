@@ -2,7 +2,7 @@
 // change in a note under changes/ and the Release workflow sets the version on main. This check fails a branch that
 // edits the version or adds a CHANGELOG.md section, one that changes shipped code without a note, and a bad note.
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { noteFormat, notesDir, readNotes } from "./release.ts";
 
 const problems: string[] = [];
@@ -43,7 +43,8 @@ if (mergeBase) {
 	const untracked = git("ls-files", "--others", "--exclude-standard").split("\n").filter(Boolean);
 	const files = [...changed, ...untracked];
 	const shipped = files.filter((file) => /^[^/]+\.ts$/.test(file) && !/(^|\.)test\.ts$/.test(file));
-	const hasNote = files.some((file) => file.startsWith(`${notesDir}/`) && file !== `${notesDir}/README.md`);
+	// A deleted note shows in the diff too; only a note that is still there releases the change.
+	const hasNote = files.some((file) => file.startsWith(`${notesDir}/`) && file !== `${notesDir}/README.md` && existsSync(file));
 	if (shipped.length > 0 && !hasNote) {
 		problems.push(`${shipped.join(", ")} changed, and no note in ${notesDir}/ says what changed for users. Add ${notesDir}/<branch-topic>.md.\n${noteFormat}`);
 	}

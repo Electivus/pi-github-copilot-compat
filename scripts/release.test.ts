@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { cpSync, mkdtempSync, readFileSync, writeFileSync, mkdirSync, existsSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -85,6 +85,21 @@ test("a branch that changes shipped code needs a note, and passes with one", () 
 	mkdirSync(join(dir, "changes"));
 	writeFileSync(join(dir, "changes", "topic.md"), note("patch", "### Fixed\n\n- A fix."));
 	assert.equal(check(dir), "");
+});
+
+test("deleting a note inherited from main does not count as the note a code change needs", () => {
+	const dir = mkdtempSync(join(tmpdir(), "check-changes-"));
+	for (const file of ["package.json", "package-lock.json", "CHANGELOG.md", "index.ts"]) cpSync(join(scripts, "..", file), join(dir, file));
+	mkdirSync(join(dir, "changes"));
+	writeFileSync(join(dir, "changes", "earlier.md"), note("patch", "### Fixed\n\n- A fix."));
+	git(dir, "init", "-q", "-b", "main");
+	git(dir, "add", ".");
+	git(dir, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "base");
+	git(dir, "update-ref", "refs/remotes/origin/main", "HEAD");
+	git(dir, "checkout", "-qb", "topic");
+	writeFileSync(join(dir, "index.ts"), "export {};\n");
+	rmSync(join(dir, "changes", "earlier.md"));
+	assert.match(check(dir), /index\.ts changed, and no note/);
 });
 
 test("the release script turns a branch's notes into a version on main and deletes them", () => {
