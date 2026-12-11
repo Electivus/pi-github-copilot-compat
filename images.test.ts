@@ -130,6 +130,16 @@ test("when text fills the request, seen images leave past the image budget", () 
 	assert.ok(JSON.stringify(sent.messages).length < JSON.stringify(context.messages).length - MiB);
 });
 
+test("the size counts UTF-8 bytes, so text outside ASCII starts a trim", () => {
+	// 800,000 characters that take three bytes each: 2.3 MiB of UTF-8, 0.8 MiB of UTF-16 code units.
+	const context = transcript([
+		user([{ type: "text", text: "This one" }, image("p1", 3 * MiB)]),
+		reply(),
+		user("\u754c".repeat(800_000)),
+	]);
+	assert.deepEqual(imageTags(withinBodyLimit(context).messages), []);
+});
+
 test("images the model has not seen are sent even past the limit", () => {
 	const context = transcript([
 		user("Earlier"),

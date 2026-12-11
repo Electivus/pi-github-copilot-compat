@@ -28,7 +28,8 @@ export function withinBodyLimit(context: TranscriptContext): TranscriptContext {
 	let imageBytes = 0;
 	context.messages.forEach((message, index) => {
 		if (message.role === "assistant") for (const image of images) image.seen = true;
-		bytes += JSON.stringify(message).length;
+		// The body goes out as UTF-8, where a character outside ASCII takes two to four bytes.
+		bytes += Buffer.byteLength(JSON.stringify(message), "utf8");
 		if (message.role === "user" || message.role === "toolResult") {
 			if (Array.isArray(message.content)) {
 				message.content.forEach((item, block) => {
