@@ -247,7 +247,7 @@ const stopped = (reply: AssistantMessage) =>
 
 const cannotReach = /Copilot Fusion picked mai-code-2-flash, which this provider cannot reach/;
 
-test("the extension registers the provider, a fusion virtual model and two handlers, and the provider lists no fusion", async (t) => {
+test("the extension registers the provider, a fusion virtual model and its handlers, and the provider lists no fusion", async (t) => {
 	const { providers, virtualModels, handlers } = load();
 	assert.equal(providers.length, 1);
 	assert.equal(providers[0].id, "github-copilot-compat");
@@ -261,7 +261,12 @@ test("the extension registers the provider, a fusion virtual model and two handl
 	assert.ok(webSocket.length > 1);
 	assert.equal(fusion.contextWindow, Math.min(...webSocket.map(({ contextWindow }) => contextWindow)));
 	assert.equal(fusion.maxTokens, Math.min(...webSocket.map(({ maxTokens }) => maxTokens)));
-	assert.deepEqual(handlers.map(({ event }) => event).sort(), ["model_select", "session_compact"]);
+	assert.deepEqual(handlers.map(({ event }) => event).sort(), [
+		"after_provider_response",
+		"model_select",
+		"provider_stream_event",
+		"session_compact",
+	]);
 
 	const { models, provider } = await harness(t);
 	await models.refresh({ allowNetwork: false });

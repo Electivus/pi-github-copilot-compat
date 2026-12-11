@@ -1,6 +1,6 @@
 {
 	"name": "pi-github-copilot-compat",
-	"version": "0.11.2",
+	"version": "0.12.0",
 	"private": true,
 	"description": "Pi extension: GitHub Copilot models over Chat Completions and Responses over WebSocket",
 	"type": "module",
@@ -26,7 +26,7 @@
 	},
 	"scripts": {
 		"check": "node scripts/check-lockfile.ts && tsc -p .",
-		"test": "node --test test.ts websocket.test.ts fusion.test.ts"
+		"test": "node --test test.ts websocket.test.ts fusion.test.ts quota.test.ts"
 	},
 	"peerDependencies": {
 		"@earendil-works/pi-ai": "*",
