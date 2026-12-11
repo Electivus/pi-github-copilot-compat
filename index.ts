@@ -102,6 +102,9 @@ export type CopilotCompatProvider = Provider<CopilotApi> & {
 	fusionModels(): ReadonlyMap<string, Model<Api>>;
 	fusionModel(route: Route): Model<Api> | undefined;
 	fusionLimits(): FusionLimits;
+	// Every entry this provider has, including those the credential does not allow. `getModels` lists only the
+	// allowed ones.
+	catalogModels(): readonly Model<Api>[];
 };
 
 export default function (pi: ExtensionAPI) {
@@ -290,6 +293,21 @@ export function createCopilotCompatProvider(
 		return smallestLimits(reachable.length > 0 ? reachable : plainWebSocketModels(models));
 	};
 	let fusionLimits = fusionLimitsOf(current, undefined);
+	const allowedModels = <M extends Model<Api>>(models: readonly M[], credential: OAuthCredential): M[] => {
+		const allowed = allowedRoutes(credential);
+		declared = effortLevels(credential);
+		lastAllowed = allowed;
+		return models.flatMap((model) => {
+			if (hasApi(model, "openai-completions")) {
+				return allowed.chatCompletions.has(catalogId(model.id)) ? [forRequest(model)] : [];
+			}
+			return allowed.webSocket.has(catalogId(model.id)) ? [model] : [];
+		});
+	};
+	// Pi applies `filterModels` only to its built-in providers, so the list Pi shows for this one is filtered here, at
+	// each refresh. Without a credential it is empty. Before the first refresh it is the whole catalog: Pi refreshes
+	// before it resolves a session's model.
+	let available: Model<CopilotApi>[] = current;
 	const provider = createProvider<CopilotApi>({
 		id,
 		name,
@@ -318,15 +336,7 @@ export function createCopilotCompatProvider(
 		models: current,
 		filterModels(models, credential) {
 			if (credential?.type !== "oauth" || credential.expires <= Date.now()) return [];
-			const allowed = allowedRoutes(credential);
-			declared = effortLevels(credential);
-			lastAllowed = allowed;
-			return models.flatMap((model) => {
-				if (hasApi(model, "openai-completions")) {
-					return allowed.chatCompletions.has(catalogId(model.id)) ? [forRequest(model)] : [];
-				}
-				return allowed.webSocket.has(catalogId(model.id)) ? [model] : [];
-			});
+			return allowedModels(models, credential);
 		},
 		api: {
 			"openai-completions": {
@@ -371,14 +381,18 @@ export function createCopilotCompatProvider(
 	// The sizes depend on the credential, which only a refresh sees. A refresh needs no network.
 	return {
 		...provider,
-		getModels: () => current,
-		getAllModels: () => current,
+		getModels: () => available,
+		getAllModels: () => available,
+		catalogModels: () => current,
 		async refreshModels(context) {
 			const next = modelsFor(catalogLimitsOf(context.credential));
 			const limits = fusionLimitsOf(next, context.credential);
+			const credential = context.credential;
+			const nextAvailable = credential?.type === "oauth" ? allowedModels(next, credential) : [];
 			await context.publish({
 				update: () => {
 					current = next;
+					available = nextAvailable;
 					fusionLimits = limits;
 				},
 			});
@@ -408,7 +422,7 @@ function fusionModel(
 	effort: FusionEffort,
 	savedLevel: (model: Model<Api>) => ModelThinkingLevel | undefined,
 ): ExtensionVirtualModel {
-	const webSocket = plainWebSocketModels(provider.getModels());
+	const webSocket = plainWebSocketModels(provider.catalogModels());
 	return {
 		provider: id,
 		id: effort.id,

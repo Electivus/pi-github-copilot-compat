@@ -1351,7 +1351,7 @@ test("Pi lists the recommended context size by default and the whole prompt budg
 	assert.deepEqual(sent, [opus, opus]);
 
 	// A credential without windows, as an older version stored it, keeps the price-tier rule.
-	await credentials.modify(provider.id, async () => fakeCredential({ availableModelIds: [opus] }));
+	await credentials.modify(provider.id, async () => fakeCredential({ availableModelIds: [opus], chatCompletionsModelIds: [opus] }));
 	await models.refresh({ allowNetwork: false });
 	assert.equal(models.getModel(provider.id, opus)?.contextWindow, 1_000_000);
 	assert.equal(models.getModel(provider.id, `${opus}-long`), undefined);
@@ -1440,6 +1440,7 @@ test("Pi lists every variant with the credential's output limit and prices", asy
 	await credentials.modify(provider.id, async () =>
 		fakeCredential({
 			availableModelIds: [luna],
+			webSocketModelIds: [luna],
 			maxOutputTokens: { [luna]: 64_000 },
 			tokenPrices: {
 				[luna]: {
@@ -1453,12 +1454,10 @@ test("Pi lists every variant with the credential's output limit and prices", asy
 		}),
 	);
 	await models.refresh({ allowNetwork: false });
-	const variants = [luna, `${luna}-long`, `${luna}-ws`, `${luna}-ws-long`].map((id) => models.getModel(provider.id, id));
+	const variants = [`${luna}-ws`, `${luna}-ws-long`].map((id) => models.getModel(provider.id, id));
 	assert.deepEqual(
 		variants.map((model) => [model?.contextWindow, model?.maxTokens]),
 		[
-			[200_000, 64_000],
-			[builtin.contextWindow, 64_000],
 			[200_000, 64_000],
 			[builtin.contextWindow, 64_000],
 		],
@@ -1473,9 +1472,9 @@ test("Pi lists every variant with the credential's output limit and prices", asy
 		});
 	}
 
-	await credentials.modify(provider.id, async () => fakeCredential({ availableModelIds: [luna] }));
+	await credentials.modify(provider.id, async () => fakeCredential({ availableModelIds: [luna], webSocketModelIds: [luna] }));
 	await models.refresh({ allowNetwork: false });
-	assert.equal(models.getModel(provider.id, luna)?.maxTokens, builtin.maxTokens);
+	assert.equal(models.getModel(provider.id, `${luna}-ws`)?.maxTokens, builtin.maxTokens);
 	assert.deepEqual(models.getModel(provider.id, `${luna}-ws-long`)?.cost, builtin.cost);
 });
 
@@ -1516,10 +1515,15 @@ test("Pi resizes images for every variant to the credential's vision limits", as
 	const builtinResize = builtin?.inputLimits?.images?.resize;
 	assert.ok(builtinResize?.maxBytes);
 	await credentials.modify(provider.id, async () =>
-		fakeCredential({ availableModelIds: [luna, opus], imageLimits: { [luna]: { maxBytes: 3_145_728, maxImages: 1 } } }),
+		fakeCredential({
+			availableModelIds: [luna, opus],
+			chatCompletionsModelIds: [opus],
+			webSocketModelIds: [luna],
+			imageLimits: { [luna]: { maxBytes: 3_145_728, maxImages: 1 } },
+		}),
 	);
 	await models.refresh({ allowNetwork: false });
-	for (const id of [luna, `${luna}-long`, `${luna}-ws`, `${luna}-ws-long`]) {
+	for (const id of [`${luna}-ws`, `${luna}-ws-long`]) {
 		assert.deepEqual(models.getModel(provider.id, id)?.inputLimits, {
 			images: { resize: { ...builtinResize, maxBytes: 3_145_728 }, maxPerMessage: 1 },
 		});
@@ -1530,15 +1534,15 @@ test("Pi resizes images for every variant to the credential's vision limits", as
 
 	// A limit above Pi's default does not raise it.
 	await credentials.modify(provider.id, async () =>
-		fakeCredential({ availableModelIds: [luna], imageLimits: { [luna]: { maxBytes: 20_000_000 } } }),
+		fakeCredential({ availableModelIds: [luna], webSocketModelIds: [luna], imageLimits: { [luna]: { maxBytes: 20_000_000 } } }),
 	);
 	await models.refresh({ allowNetwork: false });
-	assert.deepEqual(models.getModel(provider.id, luna)?.inputLimits, builtin?.inputLimits);
+	assert.deepEqual(models.getModel(provider.id, `${luna}-ws`)?.inputLimits, builtin?.inputLimits);
 
 	// A credential stored before this version keeps Pi's limits.
-	await credentials.modify(provider.id, async () => fakeCredential({ availableModelIds: [luna] }));
+	await credentials.modify(provider.id, async () => fakeCredential({ availableModelIds: [luna], webSocketModelIds: [luna] }));
 	await models.refresh({ allowNetwork: false });
-	assert.deepEqual(models.getModel(provider.id, luna)?.inputLimits, builtin?.inputLimits);
+	assert.deepEqual(models.getModel(provider.id, `${luna}-ws`)?.inputLimits, builtin?.inputLimits);
 });
 
 test("a built-in price counts only when it rounds down to the catalog's credits per batch, before a discount", async (t) => {
@@ -1754,4 +1758,29 @@ test("a login turns on the policy of a new model only when this provider can ser
 	assert.ok(oauth);
 	await oauth.login({ prompt: async () => "", notify: () => {}, signal: AbortSignal.timeout(10_000) });
 	assert.deepEqual(enabled, ["gpt-9-nova"]);
+});
+
+test("after a refresh the provider lists only the entries the credential allows, as Pi applies no filter to it", async () => {
+	const { provider, credentials, models } = setup();
+	// Pi lists an extension provider's getModels() as is (provider-composer.js uses only a built-in provider's
+	// filterModels), so the list itself must leave out what the account cannot call.
+	await credentials.modify(provider.id, async () =>
+		fakeCredential({
+			availableModelIds: [claude, gemini, websocketOnly, chatAndResponses],
+			chatCompletionsModelIds: [claude, gemini],
+			webSocketModelIds: [websocketOnly, chatAndResponses],
+		}),
+	);
+	await models.refresh({ allowNetwork: false });
+	const listed = provider.getModels().map(({ id }) => id);
+	assert.deepEqual(listed.sort(), (await models.getAvailable(provider.id)).map(({ id }) => id).sort());
+	assert.ok(listed.includes(claude) && listed.includes(websocketAlias) && listed.includes(`${chatAndResponses}-ws`));
+	// A model the account does not list, and the Chat Completions entry of a model served over Responses, are out.
+	assert.ok(!listed.includes(disabled));
+	assert.ok(!listed.includes(chatAndResponses));
+	assert.ok(provider.catalogModels().some(({ id }) => id === disabled));
+
+	await credentials.delete(provider.id);
+	await models.refresh({ allowNetwork: false });
+	assert.deepEqual(provider.getModels(), []);
 });
