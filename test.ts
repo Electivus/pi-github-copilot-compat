@@ -154,7 +154,7 @@ test("native enterprise OAuth login gates exact advertised endpoints and keeps c
 	);
 });
 
-test("refresh replaces the allowlist and drops it on metadata failure", async (t) => {
+test("refresh replaces the allowlist and drops it when the catalog denies access", async (t) => {
 	const { provider, credentials, models } = setup();
 	const refreshedHost = "api.enterprise.githubcopilot.test";
 	const refreshedToken = "tid=renewed-fake;proxy-ep=proxy.enterprise.githubcopilot.test;";
@@ -213,6 +213,120 @@ test("refresh replaces the allowlist and drops it on metadata failure", async (t
 	});
 	assert.equal(discoveryRequests, 2);
 	assert.deepEqual(await models.getAvailable(provider.id), []);
+});
+
+test("a refresh keeps the lists when the catalog fails for a reason other than access", async (t) => {
+	const { provider, credentials, models } = setup();
+	const failures: [string, () => Response | Promise<Response>][] = [
+		["timeout", () => Promise.reject(new DOMException("The operation timed out.", "TimeoutError"))],
+		["network error", () => Promise.reject(new TypeError("fetch failed"))],
+		["HTTP 500", () => new Response("private fake failure text", { status: 500 })],
+		["HTTP 503", () => new Response("private fake failure text", { status: 503 })],
+		["HTTP 429 past the retry limit", () => new Response(null, { status: 429, headers: { "Retry-After": "60" } })],
+		["unreadable body", () => new Response("not json", { status: 200 })],
+		["body without a data list", () => Response.json({ data: null })],
+	];
+	let failure = failures[0][1];
+	let discoveryRequests = 0;
+	t.mock.method(globalThis, "fetch", async (input: FetchInput, init?: RequestInit) => {
+		const request = new Request(input, init);
+		if (request.url === "https://api.github.com/copilot_internal/v2/token") return tokenResponse(token);
+		assert.equal(request.url, `https://${catalogHost}/models`);
+		// Pi's own catalog read: this account no longer lists Gemini.
+		if (request.redirect !== "error") return catalogResponse(modelEntry(claude), modelEntry(websocketOnly));
+		discoveryRequests++;
+		return failure();
+	});
+	const previous = {
+		availableModelIds: [claude, gemini, websocketOnly],
+		chatCompletionsModelIds: [claude, gemini],
+		webSocketModelIds: [websocketOnly],
+		reasoningEffortLevels: { [claude]: ["low", "high"] },
+		maxOutputTokens: { [claude]: 32_000 },
+	};
+	for (const [name, respond] of failures) {
+		failure = respond;
+		discoveryRequests = 0;
+		await credentials.modify(provider.id, async () => fakeCredential({ ...previous, expires: 0 }));
+		await models.getAuth(provider.id);
+		assert.equal(discoveryRequests, 1, name);
+		const stored = await credentials.read(provider.id);
+		assert.equal(stored?.type, "oauth", name);
+		assert.deepEqual(stored.availableModelIds, [claude, websocketOnly], name);
+		assert.deepEqual(stored.chatCompletionsModelIds, previous.chatCompletionsModelIds, name);
+		assert.deepEqual(stored.webSocketModelIds, previous.webSocketModelIds, name);
+		assert.deepEqual(stored.reasoningEffortLevels, previous.reasoningEffortLevels, name);
+		assert.deepEqual(stored.maxOutputTokens, previous.maxOutputTokens, name);
+		assert.deepEqual(stored.contextWindows, {}, name);
+		// The refresh's own availableModelIds still gate the kept lists.
+		assert.deepEqual(
+			(await models.getAvailable(provider.id)).map(({ id }) => id).sort(),
+			[claude, websocketAlias, `${websocketAlias}-long`],
+			name,
+		);
+	}
+});
+
+test("a refresh retries the catalog once after HTTP 429", async (t) => {
+	const { provider, credentials, models } = setup();
+	let replies: (() => Response)[] = [];
+	let discoveryRequests = 0;
+	t.mock.method(globalThis, "fetch", async (input: FetchInput, init?: RequestInit) => {
+		const request = new Request(input, init);
+		if (request.url === "https://api.github.com/copilot_internal/v2/token") return tokenResponse(token);
+		if (request.redirect !== "error") return catalogResponse(modelEntry(claude), modelEntry(gemini));
+		const reply = replies[discoveryRequests++];
+		assert.ok(reply, "no third catalog request");
+		return reply();
+	});
+	const limited = () => new Response(null, { status: 429, headers: { "Retry-After": "0" } });
+	const listed = () => catalogResponse(modelEntry(gemini, [modelPath]));
+
+	replies = [limited, listed];
+	await credentials.modify(provider.id, async () => fakeCredential({ expires: 0 }));
+	await models.getAuth(provider.id);
+	assert.equal(discoveryRequests, 2);
+	assert.deepEqual(
+		(await models.getAvailable(provider.id)).map(({ id }) => id),
+		[gemini],
+	);
+
+	replies = [limited, limited];
+	discoveryRequests = 0;
+	await credentials.modify(provider.id, async () => fakeCredential({ expires: 0 }));
+	await models.getAuth(provider.id);
+	assert.equal(discoveryRequests, 2);
+	assert.deepEqual(
+		(await models.getAvailable(provider.id)).map(({ id }) => id).sort(),
+		[claude, gemini],
+	);
+});
+
+test("a login without a readable catalog offers no model", async (t) => {
+	const oauth = createCopilotCompatProvider().auth.oauth;
+	assert.ok(oauth);
+	t.mock.method(globalThis, "fetch", async (input: FetchInput, init?: RequestInit) => {
+		const request = new Request(input, init);
+		if (request.url === "https://github.com/login/device/code") {
+			return Response.json({
+				device_code: "fake-device",
+				user_code: "fake-code",
+				verification_uri: "https://github.com/login/device",
+				interval: 1,
+				expires_in: 60,
+			});
+		}
+		if (request.url === "https://github.com/login/oauth/access_token") return Response.json({ access_token: "x" });
+		if (request.url === "https://api.github.com/copilot_internal/v2/token") return tokenResponse(token);
+		if (request.redirect !== "error") return catalogResponse(modelEntry(claude));
+		return new Response(null, { status: 503 });
+	});
+	const credential = await oauth.login(
+		{ prompt: async () => "", notify: () => {}, signal: new AbortController().signal } as never,
+		undefined as never,
+	);
+	assert.deepEqual(credential.chatCompletionsModelIds, []);
+	assert.deepEqual(credential.webSocketModelIds, []);
 });
 
 test("catalog discovery honors OAuth cancellation", async (t) => {

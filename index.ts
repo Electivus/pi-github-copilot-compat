@@ -3,6 +3,7 @@
 // Models with -ws in their ID use Responses over WebSocket only. Sign in again to refresh an older catalog.
 // The picker is gated; direct model lookups and local models.json overrides are not a security boundary.
 
+import { setTimeout as sleep } from "node:timers/promises";
 import {
 	type Api,
 	type AssistantMessageEventStream,
@@ -189,9 +190,9 @@ export function createCopilotCompatProvider(fusion: FusionRouter = createFusionR
 				...oauth,
 				name,
 				login: (interaction, options) =>
-					withCatalog(() => oauth.login(interaction, options), oauth, headers, builtinCosts, interaction.signal),
+					withCatalog(() => oauth.login(interaction, options), undefined, oauth, headers, builtinCosts, interaction.signal),
 				refresh: (credential, signal) =>
-					withCatalog(() => oauth.refresh(credential, signal), oauth, headers, builtinCosts, signal),
+					withCatalog(() => oauth.refresh(credential, signal), credential, oauth, headers, builtinCosts, signal),
 				toAuth(credential) {
 					const allowed = allowedRoutes(credential);
 					if (allowed.chatCompletions.size === 0 && allowed.webSocket.size === 0) {
@@ -506,6 +507,7 @@ function withCopilotHeaders<T extends StreamOptions>(context: TranscriptContext,
 
 async function withCatalog(
 	getCredential: () => Promise<OAuthCredential>,
+	previous: OAuthCredential | undefined,
 	oauth: OAuthAuth,
 	headers: ProviderHeaders,
 	builtinCosts: ReadonlyMap<string, ModelCost>,
@@ -520,14 +522,11 @@ async function withCatalog(
 		throw new Error("GitHub Copilot OAuth failed");
 	}
 
-	let routes: CatalogRoutes = {
-		chatCompletionsModelIds: [],
-		webSocketModelIds: [],
-		reasoningEffortLevels: {},
-		contextWindows: {},
-		maxOutputTokens: {},
-		tokenPrices: {},
-	};
+	// A login starts from empty lists. A refresh keeps the lists the credential has when the catalog fails for a
+	// reason that says nothing about access: a timeout, a network error, HTTP 429 or 5xx, or an unreadable body.
+	// The picker still intersects them with the `availableModelIds` of this refresh. Only HTTP 401 or 403 clears them.
+	const empty = noCatalogRoutes();
+	let routes = previous ? catalogRoutesOf(previous) : empty;
 	try {
 		signal.throwIfAborted();
 		const { baseUrl, apiKey, headers: authHeaders } = await oauth.toAuth(credential);
@@ -535,29 +534,78 @@ async function withCatalog(
 			const url = new URL(baseUrl);
 			if (url.protocol === "https:" && url.href === `${url.origin}/`) {
 				url.pathname = "/models";
-				const response = await fetch(url, {
-					headers: {
-						...headers,
-						...authHeaders,
-						Accept: "application/json",
-						Authorization: `Bearer ${apiKey}`,
-						"X-GitHub-Api-Version": "2026-06-01",
-					},
-					redirect: "error",
-					signal: AbortSignal.any([signal, AbortSignal.timeout(5_000)]),
-				});
+				const request = () =>
+					fetch(url, {
+						headers: {
+							...headers,
+							...authHeaders,
+							Accept: "application/json",
+							Authorization: `Bearer ${apiKey}`,
+							"X-GitHub-Api-Version": "2026-06-01",
+						},
+						redirect: "error",
+						signal: AbortSignal.any([signal, AbortSignal.timeout(CATALOG_TIMEOUT_MS)]),
+					});
+				let response = await request();
+				const wait = response.status === 429 ? retryDelay(response.headers.get("Retry-After")) : undefined;
+				if (wait !== undefined) {
+					await response.body?.cancel();
+					await sleep(wait, undefined, { signal });
+					response = await request();
+				}
 				if (response.ok) {
-					routes = readCatalogRoutes(await response.json(), credential.availableModelIds, builtinCosts);
+					const payload: unknown = await response.json();
+					if (Array.isArray(asRecord(payload)?.data)) {
+						routes = readCatalogRoutes(payload, credential.availableModelIds, builtinCosts);
+					}
 				} else {
 					await response.body?.cancel();
+					if (response.status === 401 || response.status === 403) routes = empty;
 				}
 			}
 		}
 	} catch {
-		// Replace the previous allowlist even when discovery times out or fails.
+		// Keep `routes` as chosen above. An abort is rethrown below.
 	}
 	signal.throwIfAborted();
 	return { ...credential, ...routes };
+}
+
+const CATALOG_TIMEOUT_MS = 5_000;
+// The longest `Retry-After` the single retry waits for. A longer one keeps the previous lists at once.
+const CATALOG_RETRY_MAX_MS = 5_000;
+const CATALOG_RETRY_DEFAULT_MS = 1_000;
+
+// The wait before the one retry after HTTP 429, or undefined when there is no retry.
+function retryDelay(retryAfter: string | null): number | undefined {
+	if (retryAfter === null) return CATALOG_RETRY_DEFAULT_MS;
+	const seconds = Number(retryAfter.trim());
+	const ms = retryAfter.trim() !== "" && Number.isFinite(seconds) ? seconds * 1_000 : Date.parse(retryAfter) - Date.now();
+	if (!Number.isFinite(ms)) return undefined;
+	const delay = Math.max(0, ms);
+	return delay <= CATALOG_RETRY_MAX_MS ? delay : undefined;
+}
+
+function noCatalogRoutes(): CatalogRoutes {
+	return {
+		chatCompletionsModelIds: [],
+		webSocketModelIds: [],
+		reasoningEffortLevels: {},
+		contextWindows: {},
+		maxOutputTokens: {},
+		tokenPrices: {},
+	};
+}
+
+// The catalog fields a credential already has. Every reader validates them again, so they are copied as stored.
+// A field the credential lacks, as in one from an older version, stays empty.
+function catalogRoutesOf(credential: OAuthCredential): CatalogRoutes {
+	const routes = noCatalogRoutes();
+	const stored = credential as Record<string, unknown>;
+	for (const key of Object.keys(routes) as (keyof CatalogRoutes)[]) {
+		if (stored[key] !== undefined) Object.assign(routes, { [key]: stored[key] });
+	}
+	return routes;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
