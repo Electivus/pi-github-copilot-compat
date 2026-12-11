@@ -26,7 +26,7 @@ import { calculateCost, lazyStream, openAICompletionsApi, openAIResponsesApi } f
 import { clampThinkingLevel, createProvider, hasApi } from "@earendil-works/pi-ai/models";
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
 import type { ExtensionAPI, ExtensionVirtualModel } from "@earendil-works/pi-coding-agent";
-import { createFusionRouter, FUSION_MODEL_ID, type FusionRouter } from "./fusion.ts";
+import { createFusionRouter, FUSION_MODEL_ID, type FusionRouter, type Route } from "./fusion.ts";
 import { copilotResponsesWebSocketFetch } from "./websocket.ts";
 
 type CopilotApi = "openai-completions" | "openai-responses";
@@ -67,6 +67,7 @@ const noRoutes: Routes = { chatCompletions: new Set(), webSocket: new Set() };
 export type CopilotCompatProvider = Provider<CopilotApi> & {
 	refreshModels: NonNullable<Provider<CopilotApi>["refreshModels"]>;
 	fusionModels(): ReadonlyMap<string, Model<Api>>;
+	fusionModel(route: Route): Model<Api> | undefined;
 	fusionLimits(): FusionLimits;
 };
 
@@ -265,6 +266,17 @@ export function createCopilotCompatProvider(fusion: FusionRouter = createFusionR
 			});
 		},
 		fusionModels: () => routesOf(current, lastAllowed),
+		// The credential's catalog is read at sign-in and refresh. When it does not list the routed model, the model
+		// /auto returns can still show that it takes the one API this provider has an entry for, as VS Code reads it.
+		fusionModel(route) {
+			const { modelId, endpoints } = route;
+			const allowed = routesOf(current, lastAllowed).get(modelId);
+			if (allowed || !endpoints || route.toolCalls === false) return allowed;
+			const listed = { chatCompletions: new Set<string>(), webSocket: new Set<string>() };
+			if (endpoints.includes("ws:/responses")) listed.webSocket.add(modelId);
+			if (endpoints.includes("/chat/completions") && !endpoints.includes("/responses")) listed.chatCompletions.add(modelId);
+			return routesOf(current, listed).get(modelId);
+		},
 		fusionLimits: () => fusionLimits,
 	};
 }
@@ -286,7 +298,7 @@ function fusionModel(provider: CopilotCompatProvider, fusion: FusionRouter, limi
 			const routed = (model: Model<Api>) => ({ model, thinkingLevel: clampThinkingLevel(model, request.thinkingLevel) });
 			if (request.reason === "direct") {
 				const live = fusion.liveRoute(sessionId);
-				const model = (live && provider.fusionModels().get(live.modelId)) ?? request.previous?.model;
+				const model = (live && provider.fusionModel(live)) ?? request.previous?.model;
 				if (model) return routed(model);
 			}
 			const [sample] = webSocket;
@@ -303,11 +315,12 @@ function fusionModel(provider: CopilotCompatProvider, fusion: FusionRouter, limi
 				origin: auth.baseUrl ?? sample.baseUrl,
 				headers: { ...auth.headers, Authorization: `Bearer ${auth.apiKey}` },
 				prompt: lastUser ? textOf(lastUser) : "",
-				hasImage: Array.isArray(lastUser?.content) && lastUser.content.some((item) => item.type === "image"),
-				reachable: new Set(reachable.keys()),
+				// Every image in the context goes with the request, as the Copilot-Vision-Request header counts them.
+				hasImage: hasImages(request.messages),
+				reachable: (route) => provider.fusionModel(route) !== undefined,
 				signal: request.signal,
 			});
-			const model = reachable.get(chosen.modelId);
+			const model = provider.fusionModel(chosen);
 			if (!model) throw new Error("Copilot Fusion routed the session to a model this credential no longer allows");
 			return routed(model);
 		},
@@ -812,15 +825,18 @@ function allowedRoutes(credential: OAuthCredential): Routes {
 function dynamicHeaders(context: TranscriptContext): ProviderHeaders {
 	// The built-in adapter adds these only for github-copilot. Its helper is not an extension virtual module.
 	const last = context.messages.at(-1);
-	const hasImages = context.messages.some(
+	return {
+		"X-Initiator": last && last.role !== "user" ? "agent" : "user",
+		"Openai-Intent": "conversation-edits",
+		...(hasImages(context.messages) ? { "Copilot-Vision-Request": "true" } : {}),
+	};
+}
+
+function hasImages(messages: readonly TranscriptContext["messages"][number][]): boolean {
+	return messages.some(
 		(message) =>
 			(message.role === "user" || message.role === "toolResult") &&
 			Array.isArray(message.content) &&
 			message.content.some((item) => item.type === "image"),
 	);
-	return {
-		"X-Initiator": last && last.role !== "user" ? "agent" : "user",
-		"Openai-Intent": "conversation-edits",
-		...(hasImages ? { "Copilot-Vision-Request": "true" } : {}),
-	};
 }
