@@ -39,8 +39,11 @@ ruleset() {
 		gh api "repos/$repo/rulesets" --method POST --input - <<<"$body" >/dev/null
 	fi
 }
+# The Release workflow pushes the version bump straight to main with a deploy key (scripts/release.ts), so deploy keys
+# bypass this ruleset. The repository's only deploy key is that one, and only the Release workflow reads its secret.
 ruleset "Protect main" '{
-  "name": "Protect main", "target": "branch", "enforcement": "active", "bypass_actors": [],
+  "name": "Protect main", "target": "branch", "enforcement": "active",
+  "bypass_actors": [{"actor_id": null, "actor_type": "DeployKey", "bypass_mode": "always"}],
   "conditions": {"ref_name": {"include": ["refs/heads/main"], "exclude": []}},
   "rules": [
     {"type": "deletion"}, {"type": "non_fast_forward"}, {"type": "required_linear_history"},
@@ -53,4 +56,12 @@ ruleset "Protect version tags" '{
   "conditions": {"ref_name": {"include": ["refs/tags/v*"], "exclude": []}},
   "rules": [{"type": "deletion"}, {"type": "non_fast_forward"}]
 }'
+# The key pair is made once; running again keeps the existing key.
+if [ -z "$(gh api "repos/$repo/keys" --jq '.[] | select(.title == "Release workflow") | .id')" ]; then
+	dir="$(mktemp -d)"
+	ssh-keygen -q -t ed25519 -N "" -C "release-workflow" -f "$dir/key"
+	gh api "repos/$repo/keys" --method POST -f title="Release workflow" -f key="$(cat "$dir/key.pub")" -F read_only=false >/dev/null
+	gh secret set RELEASE_DEPLOY_KEY --repo "$repo" <"$dir/key"
+	rm -rf "$dir"
+fi
 echo "Configured $repo."

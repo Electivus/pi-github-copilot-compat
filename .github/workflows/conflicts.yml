@@ -1,0 +1,28 @@
+name: Conflicts
+# GitHub starts no pull_request run on a branch that conflicts with main, so nothing would say it is stuck.
+# After each push to main this labels and comments on the open pull requests that main put in conflict.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+concurrency:
+  group: conflicts
+  cancel-in-progress: true
+jobs:
+  flag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '24'
+      - run: node scripts/flag-conflicts.ts
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
