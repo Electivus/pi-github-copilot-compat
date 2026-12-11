@@ -29,7 +29,7 @@ Then, inside Pi:
 /login github-copilot-compat
 ```
 
-The login is Pi's own GitHub Copilot OAuth flow, including its model-policy setup. The credential is stored under this provider's name, separate from the built-in provider's.
+The login is the extension's own copy of Pi's GitHub Copilot OAuth flow (`auth.ts`): the same OAuth app, GitHub's device flow, a Copilot token minted from `copilot_internal/v2/token`, and the same model-policy setup. The credential has the same fields as before, so a login saved by an earlier version keeps working. It is stored under this provider's name, separate from the built-in provider's. The offline tests in `auth.test.ts` and the login test in `test.ts` check this against Pi 1.9.1 with made-up responses (December 11, 2026); the new code was not run against a live account yet.
 
 ## How it works
 
@@ -308,12 +308,13 @@ The tests use fake credentials and replace `fetch` and `WebSocket`; an unexpecte
 | File | Contents |
 | --- | --- |
 | `index.ts` | The provider, the login with catalog discovery, the model filter, the reasoning-effort mapping and the `fusion` and `fusion-high` virtual models |
+| `auth.ts` | The login: device flow, token mint, Copilot API endpoint and model-policy setup |
 | `identity.ts` | The headers that identify the extension to Copilot, and the per-request headers |
 | `websocket.ts` | A `fetch` that sends a Responses request over a WebSocket and returns the frames as server-sent events |
 | `fusion.ts` | The Copilot Fusion routing: the `/auto` call and each session's routed model and token |
 | `quota.ts` | Reading the allowance from a reply, the footer line, and the hints per HTTP status |
 | `images.ts` | Which images to leave out of a request to stay under Copilot's body limit |
-| `test.ts`, `websocket.test.ts`, `fusion.test.ts`, `quota.test.ts`, `images.test.ts` | Their tests |
+| `test.ts`, `auth.test.ts`, `websocket.test.ts`, `fusion.test.ts`, `quota.test.ts`, `images.test.ts` | Their tests |
 
 ## Repository settings
 
