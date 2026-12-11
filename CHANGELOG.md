@@ -1,12 +1,63 @@
 # Changelog
 
-## [0.12.0]
+## [0.16.0]
 
 ### Added
 
 - Every `-ws` entry declares a five-minute prompt cache lifetime under short retention, so Pi's cache warming can keep its cache. Until now only Claude on Chat Completions declared one. Long retention declares none. See [Cache warming](README.md#cache-warming).
-- The five minutes are a floor: measured on December 11, 2026 on `gpt-6-luna-ws`, one run per interval through Pi 1.8.0, a repeated 31,500-token prompt read the whole prompt from the cache after 15, 270, 330 and 600 seconds, and a warm sent with Pi's own warm options at 270 seconds read it too.
-- Checked offline against Pi 1.9.1 with a fake socket: a warm repeats the request with the same `prompt_cache_key` and input, and Pi sends it with `max_output_tokens` 16.
+- A warm, or any request Pi sends with `disableContinuation`, goes whole on a WebSocket of its own and leaves the session's socket and continuation as they were. Shown offline against Pi 1.9.1 by the test `a WebSocket model declares a five-minute cache, and Pi's warm leaves the session's continuation alone`.
+- The five minutes are a floor. Measured on a Copilot Business account on December 11, 2026, on `gpt-6-luna-ws` through Pi 1.8.0, one run per interval: a repeated 31,500-token prompt sent on a new socket read the whole prompt from the cache after 15, 270, 330 and 600 seconds, and so did a warm sent with Pi's own options at 270 seconds. Where the entry expires was not measured.
+
+## [0.15.0]
+
+### Added
+
+- `fusion-high`, listed as **Copilot Fusion (High)**, routes a session through `/auto` with the `intelligence` tier and otherwise works as `fusion`. Picking one Fusion effort ends the other's route in that session. Shown by the tests `fusion-high routes with the intelligence tier and its session's requests carry its token` and `moving a session between fusion and fusion-high ends the previous effort's route and routes with the new tier`, offline against Pi 1.9.1. Measured on December 11, 2026, with a Business account and Pi 1.9.0, outside Pi with `scripts/fusion-probe.ts`: the invoice listed a request with an `intelligence` token as `Fusion (High)`, and on `gpt-6.1-terra` it cost about 70% of the list price, the same as `Fusion (Standard)`. See [Copilot Fusion](README.md#copilot-fusion).
+
+## [0.14.0]
+
+### Changed
+
+- A `-ws` model keeps its WebSocket open between the requests of a Pi session, and a request that continues the previous one sends only its new items with `previous_response_id`, as Pi's Codex WebSocket does. A request that changes the earlier transcript or its settings sends its whole input, and a continued request that Copilot refuses before any output goes out again whole on a new socket. See [Connection reuse on WebSocket models](README.md#connection-reuse-on-websocket-models). Checked offline against Pi 1.9.1 with a made-up socket, and live on a Copilot Business account on December 11, 2026 with Pi 1.9.0 and `gpt-5.3-codex-ws`: a tool result and a follow-up question each went out as one item (about 1.1 KB instead of 9 KB) on the same socket, and the answers used the earlier turns. How Copilot bills the initiator on a reused socket was not shown.
+
+## [0.13.0]
+
+### Added
+
+- Each model's image size limit now comes from Copilot's `/models` catalog for your account, when it lists `capabilities.limits.vision`. Pi resizes a new image until its base64 fits the smaller of Pi's 4.5 MiB and the catalog's `max_prompt_image_size`. The catalog's `max_prompt_images` becomes `inputLimits.images.maxPerMessage`, which Pi 1.9.1 does not act on yet. A credential from 0.12.1 or earlier keeps Pi's limits until its next refresh or login. See [Images](README.md#images).
+- A request whose session passes 4.5 MiB leaves out the oldest images that the model has already seen, until the remaining images fit 2.5 MiB and the request is back under 4.5 MiB, so it stays under Copilot's 5 MiB body limit. Until now Copilot answered such a request with HTTP 413, Pi compacted, and the next request was as large. Each image left out becomes a note, the session keeps it, and images the model has not seen are always sent. The 5 MiB limit comes from VS Code's Copilot Chat source and a third-party measurement, not from a run here.
+- Both checked offline against Pi 1.9.1 with a made-up catalog and made-up sessions, not on a live account.
+
+## [0.12.1]
+
+### Fixed
+
+- A `-ws` model's `error` frame now reaches Pi as an error with the frame's status, code and message, each cut to a fixed length. Until now every such frame became `Copilot WebSocket returned a protocol error`, so Pi neither compacted on a context overflow nor retried a rate limit. Other fields of the frame stay out of the error. Checked offline against Pi 1.9.1 on December 11, 2026 with made-up frames, where Pi's `isContextOverflow` recognizes a `context_length_exceeded` frame and `isRetryableAssistantError` a 429; not checked on a live account. See [Errors and timeouts on WebSocket models](README.md#errors-and-timeouts-on-websocket-models).
+
+### Added
+
+- A `-ws` request fails with `Copilot WebSocket idle timeout` when the socket sends no frame for Pi's `timeoutMs`, which Pi sets from its HTTP idle timeout (five minutes by default). Until now only the handshake had a limit, and a silent open socket left the turn waiting. Pi retries the error. Shown by offline tests against Pi 1.9.1 on December 11, 2026.
+
+## [0.12.0]
+
+### Added
+
+- Pi's footer shows the Copilot premium request allowance while a model of this provider is selected, such as `Copilot 58.3% of 300 premium requests left · resets 2027-01-01`. It comes from the `x-quota-snapshot-*` header of a Chat Completions reply and from `copilot_quota_snapshots` on the WebSocket's `response.completed` frame, the formats VS Code's Copilot Chat reads. Usage extensions for Pi filter on the native `github-copilot` provider, so they never showed it for this one. Checked offline against Pi 1.9.1 with made-up values by the tests in `quota.test.ts`; not checked on a live account. See [Allowance and error hints](README.md#allowance-and-error-hints).
+- A Chat Completions error with HTTP 401, 402, 403 or 429 gets a line that says what to do: sign in again, wait for the monthly reset or allow paid premium requests, check the plan and model policy, or wait. The test `a hint never changes whether Pi retries or compacts after the error` checks that Pi's retry and compaction decisions stay the same with the hint. WebSocket errors get no hint.
+
+## [0.11.2]
+
+### Fixed
+
+- A `fusion` session now routes again five minutes before its session token expires, as VS Code does, so a long request that starts near the end of the 24 hours does not outlive the token. Until now it routed again only once the token had expired. A request that does not route, such as a compaction summary, keeps the old token until it expires. Shown by the test `a session routes again five minutes before its token expires, and the old token stays live until it expires`. See [Copilot Fusion](README.md#copilot-fusion).
+- The routing request sends `has_image` when any user message or tool result in the request has an image. Until now it looked only at the last user message. A session routed without an image routes again with `has_image` when a later request brings one, unless the model `/auto` returned says it reads images; if that routing request fails, the session keeps its model. Shown by the tests that start with `a turn that brings an image` and by `when the routing call for an image fails, the session keeps its route`.
+- When the credential's catalog does not allow the routed model, the extension now reads the endpoints of the model `/auto` returns and runs the session on the matching `-ws` or Chat Completions entry, as VS Code falls back to that model. Shown by the tests that start with `a pick the login's catalog does not list`, with made-up `/auto` answers. All three were checked offline against Pi 1.9.1, not on a live account, and whether `/auto` returns `supported_endpoints` and `capabilities` for every pick was not measured.
+
+## [0.11.1]
+
+### Fixed
+
+- A token refresh no longer empties the model picker when Copilot's `/models` catalog times out, fails on the network, answers HTTP 429 or 5xx, or sends a body that is not a catalog. The credential keeps the lists and limits it had until the next refresh, and the picker still offers only models that the refresh's own model list allows. Until now any such failure dropped every model until the next refresh. HTTP 401 or 403 still drops them. After HTTP 429 the extension retries once when `Retry-After` asks for at most 5 seconds. Checked offline against Pi 1.9.1 by the tests `a refresh keeps the lists when the catalog fails for a reason other than access` and `a refresh retries the catalog once after HTTP 429`, not on a live account. See [How it works](README.md#how-it-works).
 
 ## [0.11.0]
 

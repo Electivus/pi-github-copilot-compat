@@ -28,6 +28,7 @@ import {
 	SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 import extension, { createCopilotCompatProvider } from "./index.ts";
+import { closeCopilotWebSocketSessions } from "./websocket.ts";
 
 const catalogHost = "api.business.githubcopilot.test";
 const token = `tid=fake;proxy-ep=${catalogHost.replace("api.", "proxy.")};`;
@@ -55,9 +56,9 @@ function fakeCredential(overrides?: Partial<OAuthCredential>): OAuthCredential {
 	};
 }
 
-function selection(modelId: string, sessionToken: string, expiresAt = Date.now() + day) {
+function selection(modelId: string, sessionToken: string, expiresAt = Date.now() + day, model: object = {}) {
 	return Response.json({
-		selected_model: { id: modelId },
+		selected_model: { id: modelId, ...model },
 		session_token: sessionToken,
 		expires_at: expiresAt / 1_000,
 		selection_reason: "fake",
@@ -84,10 +85,10 @@ type RouteOptions = {
 	signal?: AbortSignal;
 };
 
-async function harness(t: TestContext, { credential = fakeCredential() } = {}) {
+async function harness(t: TestContext, { credential = fakeCredential(), effort = "fusion" } = {}) {
 	const { providers, virtualModels, handlers } = load();
 	const [provider] = providers;
-	const [fusion] = virtualModels;
+	const fusion = virtualModels.find(({ id }) => id === effort);
 	assert.ok(provider && fusion);
 	const credentials = new InMemoryCredentialStore();
 	const models = createModels({ credentials });
@@ -120,24 +121,23 @@ async function harness(t: TestContext, { credential = fakeCredential() } = {}) {
 		return Promise.race([answer(), aborted]);
 	});
 
+	// One entry per request, with the handshake headers of the socket that carried it. A session reuses its socket.
 	const sockets: { headers: Headers; frames: Frame[] }[] = [];
 	let replies = 0;
 	class FixtureSocket extends EventTarget {
-		private readonly frames: Frame[] = [];
 		private readonly headers: Headers;
 
 		constructor(url: string | URL, options: { headers: HeadersInit }) {
 			super();
 			assert.equal(String(url), `wss://${catalogHost}/responses`);
 			this.headers = new Headers(options.headers);
-			sockets.push({ headers: this.headers, frames: this.frames });
 			queueMicrotask(() => this.dispatchEvent(new Event("open")));
 		}
 
 		send(frame: string) {
 			const parsed: Frame = JSON.parse(frame);
-			if (this.frames.length === 0) requests.push({ model: parsed.model, headers: this.headers });
-			this.frames.push(parsed);
+			requests.push({ model: parsed.model, headers: this.headers });
+			sockets.push({ headers: this.headers, frames: [parsed] });
 			const n = ++replies;
 			const reasoning = { type: "reasoning", id: `rs_${n}`, summary: [], encrypted_content: `fake-encrypted-${n}` };
 			const answer = {
@@ -162,7 +162,10 @@ async function harness(t: TestContext, { credential = fakeCredential() } = {}) {
 	}
 	const nativeSocket = globalThis.WebSocket;
 	Object.defineProperty(globalThis, "WebSocket", { value: FixtureSocket });
-	t.after(() => Object.defineProperty(globalThis, "WebSocket", { value: nativeSocket }));
+	t.after(() => {
+		closeCopilotWebSocketSessions();
+		Object.defineProperty(globalThis, "WebSocket", { value: nativeSocket });
+	});
 
 	const contextOf = (sessionId: string) =>
 		({
@@ -188,10 +191,14 @@ async function harness(t: TestContext, { credential = fakeCredential() } = {}) {
 		contextWindow: fusion.contextWindow ?? 0,
 		maxTokens: fusion.maxTokens ?? 0,
 	};
-	const route = async (context: Context, sessionId: string, options: RouteOptions = {}) =>
-		fusion.route(
+	const routeWith = (virtual: ExtensionVirtualModel, model: Model<Api>) => async (
+		context: Context,
+		sessionId: string,
+		options: RouteOptions = {},
+	) =>
+		virtual.route(
 			{
-				model: selected,
+				model,
 				thinkingLevel: options.thinkingLevel ?? "medium",
 				reason: options.reason ?? "user",
 				previous: options.previous && { model: options.previous },
@@ -200,6 +207,12 @@ async function harness(t: TestContext, { credential = fakeCredential() } = {}) {
 			},
 			contextOf(sessionId),
 		);
+	const route = routeWith(fusion, selected);
+	// The other effort's virtual model, as Pi would select and route it in the same session.
+	const otherEffort = virtualModels.find(({ id }) => id !== effort);
+	assert.ok(otherEffort);
+	const otherSelected: Model<Api> = { ...selected, id: otherEffort.id, name: otherEffort.name };
+	const routeOther = routeWith(otherEffort, otherSelected);
 	const catalogModel = (modelId: string) => {
 		const model = models.getModel(provider.id, modelId);
 		assert.ok(model, `No catalog model ${modelId}`);
@@ -225,6 +238,8 @@ async function harness(t: TestContext, { credential = fakeCredential() } = {}) {
 		fusion,
 		handlers,
 		selected,
+		otherSelected,
+		routeOther,
 		models,
 		route,
 		send,
@@ -247,12 +262,21 @@ const stopped = (reply: AssistantMessage) =>
 
 const cannotReach = /Copilot Fusion picked mai-code-2-flash, which this provider cannot reach/;
 
-test("the extension registers the provider, a fusion virtual model and two handlers, and the provider lists no fusion", async (t) => {
+test("the extension registers the provider, a fusion virtual model and its handlers, and the provider lists no fusion", async (t) => {
 	const { providers, virtualModels, handlers } = load();
 	assert.equal(providers.length, 1);
 	assert.equal(providers[0].id, "github-copilot-compat");
-	assert.equal(virtualModels.length, 1);
-	const [fusion] = virtualModels;
+	assert.deepEqual(
+		virtualModels.map(({ id, name }) => [id, name]),
+		[
+			["fusion", "Copilot Fusion (Standard)"],
+			["fusion-high", "Copilot Fusion (High)"],
+		],
+	);
+	const [fusion, high] = virtualModels;
+	assert.deepEqual(high.thinkingLevels, fusion.thinkingLevels);
+	assert.equal(high.contextWindow, fusion.contextWindow);
+	assert.equal(high.maxTokens, fusion.maxTokens);
 	assert.equal(fusion.provider, "github-copilot-compat");
 	assert.equal(fusion.id, "fusion");
 	assert.equal(fusion.name, "Copilot Fusion (Standard)");
@@ -261,7 +285,12 @@ test("the extension registers the provider, a fusion virtual model and two handl
 	assert.ok(webSocket.length > 1);
 	assert.equal(fusion.contextWindow, Math.min(...webSocket.map(({ contextWindow }) => contextWindow)));
 	assert.equal(fusion.maxTokens, Math.min(...webSocket.map(({ maxTokens }) => maxTokens)));
-	assert.deepEqual(handlers.map(({ event }) => event).sort(), ["model_select", "session_compact"]);
+	assert.deepEqual(handlers.map(({ event }) => event).sort(), [
+		"after_provider_response",
+		"model_select",
+		"provider_stream_event",
+		"session_compact",
+	]);
 
 	const { models, provider } = await harness(t);
 	await models.refresh({ allowNetwork: false });
@@ -350,6 +379,34 @@ test("a session routes once, concurrent first requests share the call, and an ex
 	assert.equal(sockets.at(-1)?.headers.get("Copilot-Session-Token"), "renewed-token");
 });
 
+test("a session routes again five minutes before its token expires, and the old token stays live until it expires", async (t) => {
+	t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+	const { ask, route, send, routing, answers, runs } = await harness(t);
+	const minute = 60 * 1_000;
+	answers.push(() => selection(routed, "first-token"));
+	stopped(await ask(userAsks("First"), "session"));
+
+	t.mock.timers.tick(day - 5 * minute - 1);
+	stopped(await ask(userAsks("Second"), "session", { reason: "continuation" }));
+	assert.equal(routing.length, 1);
+
+	t.mock.timers.tick(1);
+	const direct = await route(userAsks("Summarize"), "session", { reason: "direct" });
+	assert.equal(direct.model.id, `${routed}-ws`);
+	stopped(await send(direct.model.id, userAsks("Summarize"), "session"));
+	assert.equal(routing.length, 1);
+
+	answers.push(() => selection(routed, "renewed-token"));
+	stopped(await ask(userAsks("Third"), "session", { reason: "continuation" }));
+	assert.equal(routing.length, 2);
+	assert.deepEqual(runs(), [
+		[routed, "first-token"],
+		[routed, "first-token"],
+		[routed, "first-token"],
+		[routed, "renewed-token"],
+	]);
+});
+
 test("a model the provider cannot reach fails the route with an error that names it, and the next request routes again", async (t) => {
 	const { route, ask, routing, answers, sockets } = await harness(t);
 	answers.push(() => selection(unreachable, "unusable-token"));
@@ -428,6 +485,37 @@ for (const [row, overrides, pick, entry] of reachability) {
 		assert.equal(chosen.model.id, entry);
 		stopped(await send(chosen.model.id, userAsks("Hello"), "session"));
 		assert.equal(routing.length, 1);
+		assert.deepEqual(runs(), [[pick, "fake-session-token"]]);
+	});
+}
+
+const fromAuto: [row: string, credential: Partial<OAuthCredential>, pick: string, model: object, entry: string | undefined][] = [
+	["lists ws:/responses", { webSocketModelIds: [routed] }, other, { supported_endpoints: ["/responses", "ws:/responses"] }, `${other}-ws`],
+	["lists /chat/completions only", { chatCompletionsModelIds: [opus] }, claude, { supported_endpoints: ["/chat/completions"] }, claude],
+	["lists /chat/completions and /responses", {}, unreachable, { supported_endpoints: ["/chat/completions", "/responses"] }, undefined],
+	[
+		"lists ws:/responses but takes no tool calls",
+		{ webSocketModelIds: [routed] },
+		other,
+		{ supported_endpoints: ["ws:/responses"], capabilities: { supports: { tool_calls: false } } },
+		undefined,
+	],
+	["sends no endpoints", { webSocketModelIds: [routed] }, other, {}, undefined],
+];
+
+for (const [row, overrides, pick, model, entry] of fromAuto) {
+	test(`a pick the login's catalog does not list, whose model from /auto ${row}, runs on ${entry ?? "nothing"}`, async (t) => {
+		const { route, send, answers, runs } = await harness(t, { credential: fakeCredential(overrides) });
+		answers.push(() => selection(pick, "fake-session-token", Date.now() + day, model));
+		if (entry === undefined) {
+			await assert.rejects(route(userAsks("Hello"), "session"), new RegExp(`Copilot Fusion picked ${pick}`));
+			return;
+		}
+		const chosen = await route(userAsks("Hello"), "session");
+		assert.equal(chosen.model.id, entry);
+		stopped(await send(chosen.model.id, userAsks("Hello"), "session"));
+		const direct = await route(userAsks("Summarize"), "session", { reason: "direct" });
+		assert.equal(direct.model.id, entry);
 		assert.deepEqual(runs(), [[pick, "fake-session-token"]]);
 	});
 }
@@ -622,7 +710,94 @@ test("the routing prompt is the last user message's text, capped at 2,000 charac
 		},
 		"two",
 	);
-	assert.deepEqual(routing[1].body, { prompt: "Short", tier: "balance", fusion: true });
+	// The earlier image goes with the request, so the routing call says the session has one.
+	assert.deepEqual(routing[1].body, { prompt: "Short", tier: "balance", fusion: true, has_image: true });
+
+	answers.push(() => selection(routed, "fake-session-token"));
+	await route(
+		{
+			messages: [
+				{ role: "user", content: "Read the screenshot", timestamp: 0 },
+				{ role: "toolResult", toolCallId: "call", toolName: "read", content: [image], isError: false, timestamp: 1 },
+			],
+		},
+		"three",
+	);
+	assert.deepEqual(routing[2].body, { prompt: "Read the screenshot", tier: "balance", fusion: true, has_image: true });
+});
+
+const withImage = (text: string): Context => ({
+	messages: [
+		{ role: "user", content: text, timestamp: 0 },
+		{
+			role: "toolResult",
+			toolCallId: "call",
+			toolName: "read",
+			content: [{ type: "image", data: "AAAA", mimeType: "image/png" }],
+			isError: false,
+			timestamp: 1,
+		},
+	],
+});
+
+test("a turn that brings an image routes a session routed without one again, with has_image, once", async (t) => {
+	const { ask, routing, answers, runs } = await harness(t);
+	answers.push(() => selection(other, "text-token"));
+	stopped(await ask(userAsks("Hello"), "session"));
+	answers.push(() => selection(routed, "image-token"));
+	stopped(await ask(withImage("Look"), "session", { reason: "continuation" }));
+	stopped(await ask(withImage("Again"), "session", { reason: "continuation" }));
+	assert.deepEqual(
+		routing.map(({ body }) => body),
+		[
+			{ prompt: "Hello", tier: "balance", fusion: true },
+			{ prompt: "Look", tier: "balance", fusion: true, has_image: true },
+		],
+	);
+	assert.deepEqual(runs(), [
+		[other, "text-token"],
+		[routed, "image-token"],
+		[routed, "image-token"],
+	]);
+});
+
+test("a turn that brings an image keeps a route whose model /auto says reads images", async (t) => {
+	const { ask, routing, answers, runs } = await harness(t);
+	answers.push(() => selection(other, "text-token", Date.now() + day, { capabilities: { supports: { vision: true } } }));
+	stopped(await ask(userAsks("Hello"), "session"));
+	stopped(await ask(withImage("Look"), "session", { reason: "continuation" }));
+	assert.equal(routing.length, 1);
+	assert.deepEqual(runs(), [
+		[other, "text-token"],
+		[other, "text-token"],
+	]);
+});
+
+test("a route chosen with an image whose model /auto says reads none routes again on the next turn with one", async (t) => {
+	const { ask, routing, answers, runs } = await harness(t);
+	const blind = { capabilities: { supports: { vision: false } } };
+	answers.push(() => selection(other, "blind-token", Date.now() + day, blind));
+	stopped(await ask(withImage("Look"), "session"));
+	answers.push(() => selection(routed, "image-token"));
+	stopped(await ask(withImage("Again"), "session", { reason: "continuation" }));
+	assert.equal(routing.length, 2);
+	assert.deepEqual(runs(), [
+		[other, "blind-token"],
+		[routed, "image-token"],
+	]);
+});
+
+test("when the routing call for an image fails, the session keeps its route", async (t) => {
+	const { ask, routing, answers, runs } = await harness(t);
+	answers.push(() => selection(other, "text-token"));
+	stopped(await ask(userAsks("Hello"), "session"));
+	answers.push(() => new Response("fake outage", { status: 503 }));
+	stopped(await ask(withImage("Look"), "session", { reason: "continuation" }));
+	assert.equal(routing.length, 2);
+	assert.deepEqual(runs(), [
+		[other, "text-token"],
+		[other, "text-token"],
+	]);
 });
 
 test("a direct request with a live route returns the route's model with no routing call", async (t) => {
@@ -893,6 +1068,43 @@ test("selecting another model ends the session's route, and selecting fusion aga
 	]);
 });
 
+test("fusion-high routes with the intelligence tier and its session's requests carry its token", async (t) => {
+	const { route, send, routing, answers, runs } = await harness(t, { effort: "fusion-high" });
+	answers.push(() => selection(routed, "high-token"));
+	const context = userAsks("Design the queue");
+	const chosen = await route(context, "session");
+	assert.equal(chosen.model.id, `${routed}-ws`);
+	stopped(await send(chosen.model.id, context, "session"));
+	assert.deepEqual(routing[0].body, { prompt: "Design the queue", tier: "intelligence", fusion: true });
+	assert.deepEqual(runs(), [[routed, "high-token"]]);
+});
+
+test("moving a session between fusion and fusion-high ends the previous effort's route and routes with the new tier", async (t) => {
+	const { ask, route, routeOther, send, select, selected, otherSelected, routing, answers, runs } = await harness(t);
+	answers.push(() => selection(routed, "standard-token"));
+	stopped(await ask(userAsks("Hello"), "session"));
+
+	select(otherSelected, "session");
+	answers.push(() => selection(routed, "high-token"));
+	const high = await routeOther(userAsks("Harder"), "session");
+	stopped(await send(high.model.id, userAsks("Harder"), "session"));
+
+	select(selected, "session");
+	answers.push(() => selection(routed, "standard-again"));
+	const standard = await route(userAsks("Easier"), "session");
+	stopped(await send(standard.model.id, userAsks("Easier"), "session"));
+
+	assert.deepEqual(
+		routing.map(({ body }) => (body as { tier: unknown }).tier),
+		["balance", "intelligence", "balance"],
+	);
+	assert.deepEqual(runs(), [
+		[routed, "standard-token"],
+		[routed, "high-token"],
+		[routed, "standard-again"],
+	]);
+});
+
 test("selecting fusion again keeps the session's route", async (t) => {
 	const { ask, select, routing, answers, runs, selected } = await harness(t);
 	answers.push(() => selection(routed, "first-token"));
@@ -966,7 +1178,12 @@ async function fusionSession(t: TestContext, credential: OAuthCredential) {
 		session,
 		// What Pi shows before the first reply: the context usage's window and the selection's output limit.
 		limits: () => [session.getContextUsage()?.contextWindow, session.model?.maxTokens],
-		registrations: () => registrations.mock.calls.length,
+		// Registrations of `fusion`. Every refresh that registers it registers `fusion-high` with the same limits.
+		registrations: () => {
+			const ids = registrations.mock.calls.map(({ arguments: [model] }) => (model as { id: string }).id);
+			assert.equal(ids.filter((id) => id === "fusion-high").length, ids.filter((id) => id === "fusion").length);
+			return ids.filter((id) => id === "fusion").length;
+		},
 		storeCredential: (next: OAuthCredential) => credentials.modify("github-copilot-compat", async () => next),
 		refresh: () => modelRuntime.refresh({ allowNetwork: false }),
 	};

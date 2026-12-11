@@ -1,10 +1,33 @@
 export const FUSION_MODEL_ID = "fusion";
 
+// The `/auto` tier of each Fusion effort. Copilot bills a request with a token from `balance` as Fusion (Standard) and
+// one from `intelligence` as Fusion (High); it rejects `efficiency` with `fusion: true`.
+export type FusionTier = "balance" | "intelligence";
+
+export type FusionEffort = { id: string; name: string; tier: FusionTier };
+
+export const FUSION_EFFORTS: readonly FusionEffort[] = [
+	{ id: FUSION_MODEL_ID, name: "Copilot Fusion (Standard)", tier: "balance" },
+	{ id: "fusion-high", name: "Copilot Fusion (High)", tier: "intelligence" },
+];
+
 // Some corporate proxies block a large upload on every path except /chat/completions.
 const PROMPT_LIMIT = 2_000;
 const TIMEOUT_MS = 5_000;
+// VS Code routes a session again five minutes before its token expires, so a long request does not outlive it.
+const RENEW_BEFORE_MS = 5 * 60 * 1_000;
 
-export type Route = { modelId: string; sessionToken: string; expiresAt: number };
+export type Route = {
+	modelId: string;
+	sessionToken: string;
+	expiresAt: number;
+	// Whether the routing call said the session has an image.
+	withImage: boolean;
+	// From the model /auto returns, when it sends them.
+	endpoints?: readonly string[];
+	vision?: boolean;
+	toolCalls?: boolean;
+};
 
 export type RoutingRequest = {
 	sessionId: string;
@@ -12,7 +35,7 @@ export type RoutingRequest = {
 	headers: Record<string, string>;
 	prompt: string;
 	hasImage: boolean;
-	reachable: ReadonlySet<string>;
+	reachable: (route: Route) => boolean;
 	signal?: AbortSignal;
 };
 
@@ -28,7 +51,7 @@ export type FusionRouter = {
 	forget(sessionId: string): void;
 };
 
-export function createFusionRouter(): FusionRouter {
+export function createFusionRouter(tier: FusionTier = "balance"): FusionRouter {
 	const sessions = new Map<string, Session>();
 	const track = (sessionId: string, route: Promise<Route>, onFailure: Session | undefined) => {
 		const routing: Session = { state: "routing", route };
@@ -49,14 +72,18 @@ export function createFusionRouter(): FusionRouter {
 			const { sessionId } = request;
 			const session = sessions.get(sessionId);
 			if (session?.state === "routing") return session.route;
-			if (!session || Date.now() >= session.route.expiresAt) {
-				return track(sessionId, requestRoute(request), undefined);
+			if (!session || Date.now() >= session.route.expiresAt - RENEW_BEFORE_MS) {
+				return track(sessionId, requestRoute(request, tier), undefined);
 			}
 			switch (session.state) {
 				case "ready":
+					// VS Code routes again when a turn brings an image and the session's model may not read it.
+					if (request.hasImage && !seesImages(session.route)) {
+						return track(sessionId, routeAgain(session.route, request, tier), session);
+					}
 					return session.route;
 				case "compacted":
-					return track(sessionId, routeAgain(session.route, request), session);
+					return track(sessionId, routeAgain(session.route, request, tier), session);
 			}
 		},
 		compacted(sessionId) {
@@ -74,18 +101,22 @@ export function createFusionRouter(): FusionRouter {
 	};
 }
 
-async function routeAgain(previous: Route, request: RoutingRequest): Promise<Route> {
+function seesImages(route: Route): boolean {
+	return route.vision ?? route.withImage;
+}
+
+async function routeAgain(previous: Route, request: RoutingRequest, tier: FusionTier): Promise<Route> {
 	try {
-		return await requestRoute(request);
+		return await requestRoute(request, tier);
 	} catch (error) {
 		if (request.signal?.aborted) throw error;
 		return previous;
 	}
 }
 
-async function requestRoute(request: RoutingRequest): Promise<Route> {
-	const route = await select(request);
-	if (!request.reachable.has(route.modelId)) {
+async function requestRoute(request: RoutingRequest, tier: FusionTier): Promise<Route> {
+	const route = await select(request, tier);
+	if (!request.reachable(route)) {
 		throw new Error(
 			`Copilot Fusion picked ${route.modelId}, which this provider cannot reach. Pick another model for this turn.`,
 		);
@@ -93,7 +124,7 @@ async function requestRoute(request: RoutingRequest): Promise<Route> {
 	return route;
 }
 
-async function select({ origin, headers, prompt, hasImage, signal }: RoutingRequest): Promise<Route> {
+async function select({ origin, headers, prompt, hasImage, signal }: RoutingRequest, tier: FusionTier): Promise<Route> {
 	const url = URL.parse("/auto", origin);
 	if (url?.protocol !== "https:") throw new Error("Fusion routing requires an HTTPS origin");
 	const timeout = AbortSignal.timeout(TIMEOUT_MS);
@@ -104,7 +135,7 @@ async function select({ origin, headers, prompt, hasImage, signal }: RoutingRequ
 			headers: { ...headers, "Content-Type": "application/json", "X-GitHub-Api-Version": "2026-09-21" },
 			body: JSON.stringify({
 				prompt: Array.from(prompt).slice(0, PROMPT_LIMIT).join(""),
-				tier: "balance",
+				tier,
 				fusion: true,
 				...(hasImage ? { has_image: true } : {}),
 			}),
@@ -121,7 +152,7 @@ async function select({ origin, headers, prompt, hasImage, signal }: RoutingRequ
 	}
 	let route: Route | undefined;
 	try {
-		route = parseRoute(await response.json());
+		route = parseRoute(await response.json(), hasImage);
 	} catch {
 		signal?.throwIfAborted();
 	}
@@ -129,14 +160,24 @@ async function select({ origin, headers, prompt, hasImage, signal }: RoutingRequ
 	return route;
 }
 
-function parseRoute(body: unknown): Route | undefined {
+function parseRoute(body: unknown, withImage: boolean): Route | undefined {
 	if (!isRecord(body) || !isRecord(body.selected_model)) return undefined;
 	const modelId = body.selected_model.id;
 	const { session_token: sessionToken, expires_at: expiresAt } = body;
 	if (typeof modelId !== "string" || modelId === "") return undefined;
 	if (typeof sessionToken !== "string" || sessionToken === "") return undefined;
 	if (typeof expiresAt !== "number" || !Number.isFinite(expiresAt)) return undefined;
-	return { modelId, sessionToken, expiresAt: expiresAt * 1_000 };
+	const { supported_endpoints: endpoints, capabilities } = body.selected_model;
+	const supports = isRecord(capabilities) && isRecord(capabilities.supports) ? capabilities.supports : {};
+	return {
+		modelId,
+		sessionToken,
+		expiresAt: expiresAt * 1_000,
+		withImage,
+		...(Array.isArray(endpoints) ? { endpoints: endpoints.filter((item) => typeof item === "string") } : {}),
+		...(typeof supports.vision === "boolean" ? { vision: supports.vision } : {}),
+		...(typeof supports.tool_calls === "boolean" ? { toolCalls: supports.tool_calls } : {}),
+	};
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

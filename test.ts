@@ -1,17 +1,23 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+	type Api,
 	type Context,
 	createModels,
 	getCacheWarmingRequestOptions,
 	getPromptCacheTtlMs,
 	InMemoryCredentialStore,
+	isContextOverflow,
+	isRetryableAssistantError,
+	type Model,
 	ModelsError,
+	type Message,
 	type OAuthCredential,
 } from "@earendil-works/pi-ai";
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
 import { resolveCliModel } from "@earendil-works/pi-coding-agent";
 import { createCopilotCompatProvider } from "./index.ts";
+import { closeCopilotWebSocketSessions } from "./websocket.ts";
 
 const claude = "claude-sonnet-4.6";
 const gemini = "gemini-4-hydrogen";
@@ -156,7 +162,7 @@ test("native enterprise OAuth login gates exact advertised endpoints and keeps c
 	);
 });
 
-test("refresh replaces the allowlist and drops it on metadata failure", async (t) => {
+test("refresh replaces the allowlist and drops it when the catalog denies access", async (t) => {
 	const { provider, credentials, models } = setup();
 	const refreshedHost = "api.enterprise.githubcopilot.test";
 	const refreshedToken = "tid=renewed-fake;proxy-ep=proxy.enterprise.githubcopilot.test;";
@@ -215,6 +221,120 @@ test("refresh replaces the allowlist and drops it on metadata failure", async (t
 	});
 	assert.equal(discoveryRequests, 2);
 	assert.deepEqual(await models.getAvailable(provider.id), []);
+});
+
+test("a refresh keeps the lists when the catalog fails for a reason other than access", async (t) => {
+	const { provider, credentials, models } = setup();
+	const failures: [string, () => Response | Promise<Response>][] = [
+		["timeout", () => Promise.reject(new DOMException("The operation timed out.", "TimeoutError"))],
+		["network error", () => Promise.reject(new TypeError("fetch failed"))],
+		["HTTP 500", () => new Response("private fake failure text", { status: 500 })],
+		["HTTP 503", () => new Response("private fake failure text", { status: 503 })],
+		["HTTP 429 past the retry limit", () => new Response(null, { status: 429, headers: { "Retry-After": "60" } })],
+		["unreadable body", () => new Response("not json", { status: 200 })],
+		["body without a data list", () => Response.json({ data: null })],
+	];
+	let failure = failures[0][1];
+	let discoveryRequests = 0;
+	t.mock.method(globalThis, "fetch", async (input: FetchInput, init?: RequestInit) => {
+		const request = new Request(input, init);
+		if (request.url === "https://api.github.com/copilot_internal/v2/token") return tokenResponse(token);
+		assert.equal(request.url, `https://${catalogHost}/models`);
+		// Pi's own catalog read: this account no longer lists Gemini.
+		if (request.redirect !== "error") return catalogResponse(modelEntry(claude), modelEntry(websocketOnly));
+		discoveryRequests++;
+		return failure();
+	});
+	const previous = {
+		availableModelIds: [claude, gemini, websocketOnly],
+		chatCompletionsModelIds: [claude, gemini],
+		webSocketModelIds: [websocketOnly],
+		reasoningEffortLevels: { [claude]: ["low", "high"] },
+		maxOutputTokens: { [claude]: 32_000 },
+	};
+	for (const [name, respond] of failures) {
+		failure = respond;
+		discoveryRequests = 0;
+		await credentials.modify(provider.id, async () => fakeCredential({ ...previous, expires: 0 }));
+		await models.getAuth(provider.id);
+		assert.equal(discoveryRequests, 1, name);
+		const stored = await credentials.read(provider.id);
+		assert.equal(stored?.type, "oauth", name);
+		assert.deepEqual(stored.availableModelIds, [claude, websocketOnly], name);
+		assert.deepEqual(stored.chatCompletionsModelIds, previous.chatCompletionsModelIds, name);
+		assert.deepEqual(stored.webSocketModelIds, previous.webSocketModelIds, name);
+		assert.deepEqual(stored.reasoningEffortLevels, previous.reasoningEffortLevels, name);
+		assert.deepEqual(stored.maxOutputTokens, previous.maxOutputTokens, name);
+		assert.deepEqual(stored.contextWindows, {}, name);
+		// The refresh's own availableModelIds still gate the kept lists.
+		assert.deepEqual(
+			(await models.getAvailable(provider.id)).map(({ id }) => id).sort(),
+			[claude, websocketAlias, `${websocketAlias}-long`],
+			name,
+		);
+	}
+});
+
+test("a refresh retries the catalog once after HTTP 429", async (t) => {
+	const { provider, credentials, models } = setup();
+	let replies: (() => Response)[] = [];
+	let discoveryRequests = 0;
+	t.mock.method(globalThis, "fetch", async (input: FetchInput, init?: RequestInit) => {
+		const request = new Request(input, init);
+		if (request.url === "https://api.github.com/copilot_internal/v2/token") return tokenResponse(token);
+		if (request.redirect !== "error") return catalogResponse(modelEntry(claude), modelEntry(gemini));
+		const reply = replies[discoveryRequests++];
+		assert.ok(reply, "no third catalog request");
+		return reply();
+	});
+	const limited = () => new Response(null, { status: 429, headers: { "Retry-After": "0" } });
+	const listed = () => catalogResponse(modelEntry(gemini, [modelPath]));
+
+	replies = [limited, listed];
+	await credentials.modify(provider.id, async () => fakeCredential({ expires: 0 }));
+	await models.getAuth(provider.id);
+	assert.equal(discoveryRequests, 2);
+	assert.deepEqual(
+		(await models.getAvailable(provider.id)).map(({ id }) => id),
+		[gemini],
+	);
+
+	replies = [limited, limited];
+	discoveryRequests = 0;
+	await credentials.modify(provider.id, async () => fakeCredential({ expires: 0 }));
+	await models.getAuth(provider.id);
+	assert.equal(discoveryRequests, 2);
+	assert.deepEqual(
+		(await models.getAvailable(provider.id)).map(({ id }) => id).sort(),
+		[claude, gemini],
+	);
+});
+
+test("a login without a readable catalog offers no model", async (t) => {
+	const oauth = createCopilotCompatProvider().auth.oauth;
+	assert.ok(oauth);
+	t.mock.method(globalThis, "fetch", async (input: FetchInput, init?: RequestInit) => {
+		const request = new Request(input, init);
+		if (request.url === "https://github.com/login/device/code") {
+			return Response.json({
+				device_code: "fake-device",
+				user_code: "fake-code",
+				verification_uri: "https://github.com/login/device",
+				interval: 1,
+				expires_in: 60,
+			});
+		}
+		if (request.url === "https://github.com/login/oauth/access_token") return Response.json({ access_token: "x" });
+		if (request.url === "https://api.github.com/copilot_internal/v2/token") return tokenResponse(token);
+		if (request.redirect !== "error") return catalogResponse(modelEntry(claude));
+		return new Response(null, { status: 503 });
+	});
+	const credential = await oauth.login(
+		{ prompt: async () => "", notify: () => {}, signal: new AbortController().signal } as never,
+		undefined as never,
+	);
+	assert.deepEqual(credential.chatCompletionsModelIds, []);
+	assert.deepEqual(credential.webSocketModelIds, []);
 });
 
 test("catalog discovery honors OAuth cancellation", async (t) => {
@@ -292,6 +412,118 @@ test("a fuzzy model pattern picks a model's default size over its -long entry", 
 		const resolved = resolveCliModel({ cliModel, modelRuntime });
 		assert.equal(resolved.model?.id, websocketAlias, cliModel);
 	}
+});
+
+// A session that read six 1 MiB screenshots, about 6 MiB of base64.
+function screenshotSession(model: Model<Api>): Context {
+	const context: Context = { messages: [{ role: "user", timestamp: 0, content: "Read the screenshots" }] };
+	for (let turn = 0; turn < 6; turn++) {
+		const id = `call-${turn}`;
+		context.messages.push(
+			{
+				role: "assistant",
+				content: [{ type: "toolCall", id, name: "read", arguments: { path: `shot-${turn}.png` } }],
+				api: model.api,
+				provider: model.provider,
+				model: model.id,
+				usage: {
+					input: 0,
+					output: 0,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 0,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				stopReason: "toolUse",
+				timestamp: 0,
+			},
+			{
+				role: "toolResult",
+				toolCallId: id,
+				toolName: "read",
+				content: [{ type: "image", mimeType: "image/png", data: "A".repeat(1024 * 1024) }],
+				isError: false,
+				timestamp: 0,
+			},
+		);
+	}
+	return context;
+}
+
+const imagesKept = (context: Context) =>
+	context.messages.filter((message) => message.role === "toolResult" && message.content[0]?.type === "image").length;
+
+test("a Chat Completions request leaves seen images out to stay under Copilot's body limit", async () => {
+	const { provider, credentials, models } = setup();
+	await credentials.modify(provider.id, async () => fakeCredential());
+	const model = (await models.getAvailable(provider.id)).find(({ id }) => id === claude);
+	assert.ok(model);
+	const context = screenshotSession(model);
+	const bodies: string[] = [];
+	const fetch: typeof globalThis.fetch = async (input, init) => {
+		bodies.push(await new Request(input, init).text());
+		const chunk = { id: "fake-chunk", choices: [{ index: 0, delta: { content: "ok" }, finish_reason: "stop" }] };
+		return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, {
+			headers: { "Content-Type": "text/event-stream" },
+		});
+	};
+	const reply = await models.completeSimple(model, context, { fetch });
+	assert.equal(reply.stopReason, "stop", reply.errorMessage);
+	const [body] = bodies;
+	assert.ok(body && body.length < 5 * 1024 * 1024, `${body?.length} bytes`);
+	assert.equal(body.split("data:image/png;base64,").length - 1, 3);
+	assert.match(body, /Read shot-0.png again if you need it/);
+	// The session keeps every image.
+	assert.equal(imagesKept(context), 6);
+});
+
+test("a WebSocket request leaves seen images out to stay under Copilot's body limit", async (t) => {
+	const { provider, credentials, models } = setup();
+	await credentials.modify(provider.id, async () =>
+		fakeCredential({ availableModelIds: [websocketOnly], chatCompletionsModelIds: [], webSocketModelIds: [websocketOnly] }),
+	);
+	const [model] = await models.getAvailable(provider.id);
+	assert.equal(model.id, websocketAlias);
+	const frames: string[] = [];
+	const message = {
+		type: "message",
+		id: "msg_fixture",
+		role: "assistant",
+		status: "completed",
+		content: [{ type: "output_text", text: "ok", annotations: [] }],
+	};
+	class FixtureSocket extends EventTarget {
+		constructor() {
+			super();
+			queueMicrotask(() => this.dispatchEvent(new Event("open")));
+		}
+
+		send(frame: string) {
+			frames.push(frame);
+			queueMicrotask(() => {
+				for (const event of [
+					{ type: "response.output_item.added", output_index: 0, item: { ...message, content: [] } },
+					{ type: "response.output_item.done", output_index: 0, item: message },
+					{ type: "response.completed", response: { status: "completed", output: [message] } },
+				]) {
+					this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(event) }));
+				}
+			});
+		}
+
+		close() {}
+	}
+	const nativeSocket = globalThis.WebSocket;
+	Object.defineProperty(globalThis, "WebSocket", { value: FixtureSocket });
+	t.after(() => Object.defineProperty(globalThis, "WebSocket", { value: nativeSocket }));
+	const fetch: typeof globalThis.fetch = () => Promise.reject(new Error("Unexpected HTTPS request"));
+	const context = screenshotSession(model);
+	const reply = await models.completeSimple(model, context, { fetch, signal: AbortSignal.timeout(5_000) });
+	assert.equal(reply.stopReason, "stop", reply.errorMessage);
+	const [frame] = frames;
+	assert.ok(frame && frame.length < 5 * 1024 * 1024, `${frame?.length} bytes`);
+	assert.equal(frame.split("data:image/png;base64,").length - 1, 3);
+	assert.equal(imagesKept(context), 6);
 });
 
 test("sends Claude to Chat Completions with Copilot headers and does not fall back after 403", async () => {
@@ -670,7 +902,10 @@ test("a WebSocket model sends its wire ID, streams tools, and never uses HTTP", 
 	// Substitute only the socket boundary. Both the Pi Responses adapter and provider dispatch run normally.
 	const nativeSocket = globalThis.WebSocket;
 	Object.defineProperty(globalThis, "WebSocket", { value: FixtureSocket });
-	t.after(() => Object.defineProperty(globalThis, "WebSocket", { value: nativeSocket }));
+	t.after(() => {
+		closeCopilotWebSocketSessions();
+		Object.defineProperty(globalThis, "WebSocket", { value: nativeSocket });
+	});
 	const fetch = t.mock.fn<typeof globalThis.fetch>(() => Promise.reject(new Error("Unexpected HTTPS request")));
 	const context: Context = {
 		messages: [{ role: "user", content: "Use the tool", timestamp: 0 }],
@@ -696,6 +931,75 @@ test("a WebSocket model sends its wire ID, streams tools, and never uses HTTP", 
 	assert.equal(sent, 2);
 	assert.equal(connected, 2);
 	assert.equal(fetch.mock.callCount(), 0);
+});
+
+test("a WebSocket error frame reaches Pi with the code and message that decide compaction or retry", async (t) => {
+	const { provider, credentials, models } = setup();
+	await credentials.modify(provider.id, async () =>
+		fakeCredential({
+			availableModelIds: [websocketOnly],
+			chatCompletionsModelIds: [],
+			webSocketModelIds: [websocketOnly],
+		}),
+	);
+	const [model] = await models.getAvailable(provider.id);
+	let reply: object | undefined;
+	class FixtureSocket extends EventTarget {
+		constructor() {
+			super();
+			queueMicrotask(() => this.dispatchEvent(new Event("open")));
+		}
+
+		send() {
+			const frame = reply;
+			// An empty reply leaves the socket open and silent.
+			if (frame) queueMicrotask(() => this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(frame) })));
+		}
+
+		close() {}
+	}
+	const nativeSocket = globalThis.WebSocket;
+	Object.defineProperty(globalThis, "WebSocket", { value: FixtureSocket });
+	t.after(() => Object.defineProperty(globalThis, "WebSocket", { value: nativeSocket }));
+	const fetch: typeof globalThis.fetch = () => Promise.reject(new Error("Unexpected HTTPS request"));
+	const signal = AbortSignal.timeout(5_000);
+	const context: Context = { messages: [{ role: "user", content: "Hello", timestamp: 0 }] };
+
+	// The shape that OpenAI's Responses WebSocket sends, with a field that must stay out of the error text.
+	reply = {
+		type: "error",
+		status: 400,
+		error: {
+			type: "invalid_request_error",
+			code: "context_length_exceeded",
+			message: "Your input exceeds the context window of this model. Please adjust your input and try again.",
+			param: "input",
+		},
+		private: "not for the error text",
+	};
+	const overflow = await models.completeSimple(model, context, { fetch, signal, maxRetries: 0 });
+	assert.equal(overflow.stopReason, "error");
+	assert.match(overflow.errorMessage ?? "", /\(400\): context_length_exceeded - Your input exceeds the context window/);
+	assert.doesNotMatch(overflow.errorMessage ?? "", /not for the error text|"param"/);
+	assert.equal(isContextOverflow(overflow, model.contextWindow), true);
+	assert.equal(isRetryableAssistantError(overflow), false);
+
+	reply = {
+		type: "error",
+		status: 429,
+		error: { type: "rate_limit_error", code: "rate_limit_exceeded", message: "Rate limit reached. Retry shortly." },
+	};
+	const limited = await models.completeSimple(model, context, { fetch, signal, maxRetries: 0 });
+	assert.equal(limited.stopReason, "error");
+	assert.equal(isContextOverflow(limited, model.contextWindow), false);
+	assert.equal(isRetryableAssistantError(limited), true);
+
+	// Pi passes its HTTP idle timeout as `timeoutMs`. A silent socket ends with an error Pi retries.
+	reply = undefined;
+	const silent = await models.completeSimple(model, context, { fetch, signal, maxRetries: 0, timeoutMs: 20 });
+	assert.equal(silent.stopReason, "error");
+	assert.match(silent.errorMessage ?? "", /Copilot WebSocket idle timeout: no frame for 20ms/);
+	assert.equal(isRetryableAssistantError(silent), true);
 });
 
 test("a WebSocket model sends a thinking level change as configuration_update items", async (t) => {
@@ -742,7 +1046,10 @@ test("a WebSocket model sends a thinking level change as configuration_update it
 	}
 	const nativeSocket = globalThis.WebSocket;
 	Object.defineProperty(globalThis, "WebSocket", { value: FixtureSocket });
-	t.after(() => Object.defineProperty(globalThis, "WebSocket", { value: nativeSocket }));
+	t.after(() => {
+		closeCopilotWebSocketSessions();
+		Object.defineProperty(globalThis, "WebSocket", { value: nativeSocket });
+	});
 	const fetch: typeof globalThis.fetch = () => Promise.reject(new Error("Unexpected HTTPS request"));
 	const signal = AbortSignal.timeout(5_000);
 	const context: Context = { messages: [{ role: "user", content: "Hello", timestamp: 0 }] };
@@ -760,7 +1067,7 @@ test("a WebSocket model sends a thinking level change as configuration_update it
 	assert.equal(frames[1].reasoning?.effort, frames[0].reasoning?.effort);
 });
 
-test("a WebSocket model declares a five-minute cache, and Pi's warm repeats its request with the same cache key", async (t) => {
+test("a WebSocket model declares a five-minute cache, and Pi's warm leaves the session's continuation alone", async (t) => {
 	const { provider, credentials, models } = setup();
 	await credentials.modify(provider.id, async () =>
 		fakeCredential({
@@ -776,28 +1083,27 @@ test("a WebSocket model declares a five-minute cache, and Pi's warm repeats its 
 	assert.equal(getPromptCacheTtlMs(model, { cacheRetention: "long" }), undefined);
 	assert.equal(getPromptCacheTtlMs(model, { cacheRetention: "none" }), undefined);
 
-	type Frame = { prompt_cache_key?: string; max_output_tokens?: number; input: unknown[]; previous_response_id?: string };
+	type Frame = { prompt_cache_key?: string; max_output_tokens?: number; previous_response_id?: string; input: unknown[] };
 	const frames: Frame[] = [];
-	const message = {
-		type: "message",
-		id: "msg_fixture",
-		role: "assistant",
-		status: "completed",
-		content: [{ type: "output_text", text: "ok", annotations: [] }],
-	};
+	let connected = 0;
+	let replies = 0;
 	class FixtureSocket extends EventTarget {
+		readonly readyState = 1;
+
 		constructor() {
 			super();
+			connected++;
 			queueMicrotask(() => this.dispatchEvent(new Event("open")));
 		}
 
 		send(frame: string) {
 			frames.push(JSON.parse(frame));
+			const n = ++replies;
+			const call = { type: "function_call", id: `fc_${n}`, call_id: `call_${n}`, name: "look_up", arguments: "{}" };
 			queueMicrotask(() => {
 				for (const event of [
-					{ type: "response.output_item.added", output_index: 0, item: { ...message, content: [] } },
-					{ type: "response.output_item.done", output_index: 0, item: message },
-					{ type: "response.completed", response: { status: "completed", output: [message] } },
+					{ type: "response.output_item.done", output_index: 0, item: call },
+					{ type: "response.completed", response: { id: `resp_${n}`, status: "completed", output: [call] } },
 				]) {
 					this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(event) }));
 				}
@@ -808,24 +1114,139 @@ test("a WebSocket model declares a five-minute cache, and Pi's warm repeats its 
 	}
 	const nativeSocket = globalThis.WebSocket;
 	Object.defineProperty(globalThis, "WebSocket", { value: FixtureSocket });
-	t.after(() => Object.defineProperty(globalThis, "WebSocket", { value: nativeSocket }));
+	t.after(() => {
+		closeCopilotWebSocketSessions();
+		Object.defineProperty(globalThis, "WebSocket", { value: nativeSocket });
+	});
 	const fetch: typeof globalThis.fetch = () => Promise.reject(new Error("Unexpected HTTPS request"));
 	const signal = AbortSignal.timeout(5_000);
-	const context: Context = { messages: [{ role: "user", content: "Hello", timestamp: 0 }] };
-	const options = { fetch, signal, sessionId: "fake-session", reasoning: "high" as const };
-	const reply = await models.completeSimple(model, context, options);
-	assert.equal(reply.stopReason, "stop", reply.errorMessage ?? "unexpected stop reason");
-	// Pi's cache warmer sends the same request with these options.
-	const warm = await models.completeSimple(model, context, getCacheWarmingRequestOptions(options, signal));
-	assert.equal(warm.stopReason, "stop", warm.errorMessage ?? "unexpected stop reason");
+	const options = { fetch, signal, reasoning: "high" as const, sessionId: "session-warm" };
+	const context: Context = {
+		messages: [{ role: "user", content: "Use the tool", timestamp: 0 }],
+		tools: [{ name: "look_up", description: "Look up", parameters: { type: "object", properties: {} } }],
+	};
 
-	assert.equal(frames.length, 2);
-	assert.equal(frames[0].prompt_cache_key, "fake-session");
-	assert.equal(frames[1].prompt_cache_key, frames[0].prompt_cache_key);
-	assert.deepEqual(frames[1].input, frames[0].input);
+	const first = await models.completeSimple(model, context, options);
+	assert.equal(first.stopReason, "toolUse", first.errorMessage ?? "unexpected stop reason");
+	// Pi's cache warmer repeats the request it warms with these options.
+	const warm = await models.completeSimple(model, context, getCacheWarmingRequestOptions(options, signal));
+	assert.notEqual(warm.stopReason, "error", warm.errorMessage);
+	context.messages.push(first, {
+		role: "toolResult",
+		toolCallId: "call_1|fc_1",
+		toolName: "look_up",
+		content: [{ type: "text", text: "found" }],
+		isError: false,
+		timestamp: 1,
+	});
+	await models.completeSimple(model, context, options);
+
+	// The warm went whole on a socket of its own, under the session's cache key, with Pi's minimum output cap.
 	assert.equal(frames[1].previous_response_id, undefined);
-	// Pi raises the warm's one-token cap to the Responses API's minimum.
+	assert.deepEqual(frames[1].input, frames[0].input);
+	assert.equal(frames[1].prompt_cache_key, "session-warm");
+	assert.equal(frames[1].prompt_cache_key, frames[0].prompt_cache_key);
 	assert.equal(frames[1].max_output_tokens, 16);
+	// The next real request continues the first one on the session's socket.
+	assert.equal(frames[2].previous_response_id, "resp_1");
+	assert.equal(connected, 2);
+});
+
+test("a session's next request on a WebSocket model sends only the new items on the same socket", async (t) => {
+	const { provider, credentials, models } = setup();
+	await credentials.modify(provider.id, async () =>
+		fakeCredential({
+			availableModelIds: [websocketOnly],
+			chatCompletionsModelIds: [],
+			webSocketModelIds: [websocketOnly],
+		}),
+	);
+	const [model] = await models.getAvailable(provider.id);
+
+	type Frame = { previous_response_id?: string; input: { type?: string; role?: string }[] };
+	const frames: Frame[] = [];
+	let connected = 0;
+	let replies = 0;
+	class FixtureSocket extends EventTarget {
+		readonly readyState = 1;
+
+		constructor() {
+			super();
+			connected++;
+			queueMicrotask(() => this.dispatchEvent(new Event("open")));
+		}
+
+		send(frame: string) {
+			frames.push(JSON.parse(frame));
+			const n = ++replies;
+			const reasoning = { type: "reasoning", id: `rs_${n}`, summary: [], encrypted_content: `fake-encrypted-${n}` };
+			// Pi shortens a message ID over 64 characters when it sends the message back.
+			const message = {
+				type: "message",
+				id: `msg_${"x".repeat(80)}_${n}`,
+				role: "assistant",
+				status: "completed",
+				content: [{ type: "output_text", text: `reply ${n}`, annotations: [] }],
+			};
+			const call = { type: "function_call", id: `fc_${n}`, call_id: `call_${n}`, name: "look_up", arguments: '{"name": "x"}' };
+			const output = [reasoning, message, call];
+			queueMicrotask(() => {
+				for (const event of [
+					...output.map((item, index) => ({ type: "response.output_item.done", output_index: index, item })),
+					{ type: "response.completed", response: { id: `resp_${n}`, status: "completed", output } },
+				]) {
+					this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(event) }));
+				}
+			});
+		}
+
+		close() {}
+	}
+	const nativeSocket = globalThis.WebSocket;
+	Object.defineProperty(globalThis, "WebSocket", { value: FixtureSocket });
+	t.after(() => {
+		closeCopilotWebSocketSessions();
+		Object.defineProperty(globalThis, "WebSocket", { value: nativeSocket });
+	});
+	const fetch: typeof globalThis.fetch = () => Promise.reject(new Error("Unexpected HTTPS request"));
+	const options = { fetch, signal: AbortSignal.timeout(5_000), reasoning: "high" as const, sessionId: "session-delta" };
+	const context: Context = {
+		messages: [{ role: "user", content: "Use the tool", timestamp: 0 }],
+		tools: [
+			{
+				name: "look_up",
+				description: "Use the fixture name",
+				parameters: { type: "object", properties: { name: { type: "string" } }, required: ["name"] },
+			},
+		],
+	};
+	const answer = (n: number): Message => ({
+		role: "toolResult",
+		toolCallId: `call_${n}|fc_${n}`,
+		toolName: "look_up",
+		content: [{ type: "text", text: "found" }],
+		isError: false,
+		timestamp: n,
+	});
+
+	const first = await models.completeSimple(model, context, options);
+	assert.equal(first.stopReason, "toolUse", first.errorMessage ?? "unexpected stop reason");
+	context.messages.push(first, answer(1));
+	const second = await models.completeSimple(model, context, options);
+	assert.equal(second.stopReason, "toolUse", second.errorMessage ?? "unexpected stop reason");
+	// A transcript that no longer starts with what Copilot holds goes out whole.
+	context.messages = [{ role: "user", content: "Use the tool again", timestamp: 0 }, ...context.messages.slice(1), second, answer(2)];
+	await models.completeSimple(model, context, options);
+
+	assert.equal(connected, 1);
+	assert.equal(frames[0].previous_response_id, undefined);
+	assert.equal(frames[1].previous_response_id, "resp_1");
+	assert.deepEqual(
+		frames[1].input.map(({ type }) => type),
+		["function_call_output", "configuration_update"],
+	);
+	assert.equal(frames[2].previous_response_id, undefined);
+	assert.ok(frames[2].input.length > frames[1].input.length + frames[0].input.length);
 });
 
 const opus = "claude-opus-5.5";
@@ -1048,6 +1469,68 @@ test("Pi lists every variant with the credential's output limit and prices", asy
 	await models.refresh({ allowNetwork: false });
 	assert.equal(models.getModel(provider.id, luna)?.maxTokens, builtin.maxTokens);
 	assert.deepEqual(models.getModel(provider.id, `${luna}-ws-long`)?.cost, builtin.cost);
+});
+
+test("a refresh stores the catalog's vision limits for the models it allows", async (t) => {
+	const oauth = createCopilotCompatProvider().auth.oauth;
+	assert.ok(oauth);
+	const vision = (limits: unknown) => ({ capabilities: { limits: { vision: limits } } });
+	const ids = ["codex", "bytes-only", "count-only", "empty", "denied"];
+	t.mock.method(globalThis, "fetch", async (input: FetchInput, init?: RequestInit) => {
+		const request = new Request(input, init);
+		if (request.url === "https://api.github.com/copilot_internal/v2/token") return tokenResponse(token);
+		assert.equal(request.url, `https://${catalogHost}/models`);
+		if (request.redirect !== "error") return catalogResponse(...ids.map((id) => modelEntry(id)));
+		const media = ["image/jpeg", "image/png"];
+		return catalogResponse(
+			// The shape VS Code's mock Copilot server gives gpt-5.3-codex.
+			{ ...modelEntry("codex", [modelPath]), ...vision({ max_prompt_image_size: 3_145_728, max_prompt_images: 1, supported_media_types: media }) },
+			{ ...modelEntry("bytes-only", [modelPath]), ...vision({ max_prompt_image_size: 1_048_576 }) },
+			{ ...modelEntry("count-only", [modelPath]), ...vision({ max_prompt_images: 5, max_prompt_image_size: 0 }) },
+			{ ...modelEntry("empty", [modelPath]), ...vision({ supported_media_types: media }) },
+			{ ...modelEntry("denied", [modelPath]), ...vision({ max_prompt_images: 1 }), policy: { state: "disabled" } },
+			{ ...modelEntry("unavailable", [modelPath]), ...vision({ max_prompt_images: 1 }) },
+		);
+	});
+	const credential = await oauth.refresh(fakeCredential({ availableModelIds: ids }), AbortSignal.timeout(5_000));
+	assert.deepEqual(credential.imageLimits, {
+		codex: { maxBytes: 3_145_728, maxImages: 1 },
+		"bytes-only": { maxBytes: 1_048_576 },
+		"count-only": { maxImages: 5 },
+	});
+});
+
+test("Pi resizes images for every variant to the credential's vision limits", async () => {
+	const { provider, credentials, models } = setup();
+	const luna = "gpt-6-luna";
+	const native = builtinProviders().find((entry) => entry.id === "github-copilot");
+	const builtin = native?.getModels().find(({ id }) => id === luna);
+	const builtinResize = builtin?.inputLimits?.images?.resize;
+	assert.ok(builtinResize?.maxBytes);
+	await credentials.modify(provider.id, async () =>
+		fakeCredential({ availableModelIds: [luna, opus], imageLimits: { [luna]: { maxBytes: 3_145_728, maxImages: 1 } } }),
+	);
+	await models.refresh({ allowNetwork: false });
+	for (const id of [luna, `${luna}-long`, `${luna}-ws`, `${luna}-ws-long`]) {
+		assert.deepEqual(models.getModel(provider.id, id)?.inputLimits, {
+			images: { resize: { ...builtinResize, maxBytes: 3_145_728 }, maxPerMessage: 1 },
+		});
+	}
+	// A model without vision limits keeps Pi's.
+	const builtinOpus = native?.getModels().find(({ id }) => id === opus);
+	assert.deepEqual(models.getModel(provider.id, opus)?.inputLimits, builtinOpus?.inputLimits);
+
+	// A limit above Pi's default does not raise it.
+	await credentials.modify(provider.id, async () =>
+		fakeCredential({ availableModelIds: [luna], imageLimits: { [luna]: { maxBytes: 20_000_000 } } }),
+	);
+	await models.refresh({ allowNetwork: false });
+	assert.deepEqual(models.getModel(provider.id, luna)?.inputLimits, builtin?.inputLimits);
+
+	// A credential stored before this version keeps Pi's limits.
+	await credentials.modify(provider.id, async () => fakeCredential({ availableModelIds: [luna] }));
+	await models.refresh({ allowNetwork: false });
+	assert.deepEqual(models.getModel(provider.id, luna)?.inputLimits, builtin?.inputLimits);
 });
 
 test("a built-in price counts only when it rounds down to the catalog's credits per batch, before a discount", async (t) => {
