@@ -25,8 +25,8 @@
 		]
 	},
 	"scripts": {
-		"check": "node scripts/check-lockfile.ts && node scripts/check-changelog.ts && tsc -p .",
-		"test": "node --test test.ts websocket.test.ts fusion.test.ts quota.test.ts images.test.ts"
+		"check": "node scripts/check-lockfile.ts && node scripts/check-changelog.ts && node scripts/check-changes.ts && tsc -p .",
+		"test": "node --test test.ts websocket.test.ts fusion.test.ts quota.test.ts images.test.ts scripts/release.test.ts"
 	},
 	"peerDependencies": {
 		"@earendil-works/pi-ai": "*",
