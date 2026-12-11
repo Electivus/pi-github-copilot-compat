@@ -1,6 +1,6 @@
 // Measures what Copilot's routing endpoints return for a real login, for the Fusion questions in the README.
 //
-// Run with Node 24: `node scripts/fusion-probe.ts` reads Pi's stored credential for this provider and calls only
+// Run from a checkout with Node 24, after `npm ci --ignore-scripts`: `node scripts/fusion-probe.ts` reads Pi's stored credential for this provider and calls only
 // routing and catalog endpoints, which run no model. `--bill` also sends one short request per session token, so
 // the invoice can show which of them Copilot bills as Fusion. Tokens are never printed.
 //
@@ -9,6 +9,9 @@
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { hasApi } from "@earendil-works/pi-ai/models";
+import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
+import { copilotResponsesWebSocketFetch } from "../websocket.ts";
 
 const PROVIDER_IDS = ["github-copilot-compat", "github-copilot"];
 const COPILOT_HEADERS = {
@@ -31,7 +34,16 @@ function isRecord(value: unknown): value is Json {
 	return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-function loadCredential(): { access: string; refresh?: string; expires?: number; enterpriseUrl?: string; provider: string } {
+type Credential = {
+	access: string;
+	refresh?: string;
+	expires?: number;
+	enterpriseUrl?: string;
+	provider: string;
+	availableModelIds?: string[];
+};
+
+function loadCredential(): Credential {
 	const dir = process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent");
 	const auth: unknown = JSON.parse(readFileSync(join(dir, "auth.json"), "utf8"));
 	if (!isRecord(auth)) throw new Error("auth.json is not an object");
@@ -44,6 +56,7 @@ function loadCredential(): { access: string; refresh?: string; expires?: number;
 				refresh: typeof entry.refresh === "string" ? entry.refresh : undefined,
 				expires: typeof entry.expires === "number" ? entry.expires : undefined,
 				enterpriseUrl: typeof entry.enterpriseUrl === "string" ? entry.enterpriseUrl : undefined,
+				availableModelIds: Array.isArray(entry.availableModelIds) ? entry.availableModelIds.map(String) : undefined,
 			};
 		}
 	}
@@ -51,7 +64,7 @@ function loadCredential(): { access: string; refresh?: string; expires?: number;
 }
 
 // Exchanges the stored GitHub token for a fresh Copilot token in memory, as Pi's refresh does. Nothing is written.
-async function freshToken(credential: ReturnType<typeof loadCredential>): Promise<string> {
+async function freshToken(credential: Credential): Promise<string> {
 	if (credential.expires === undefined || credential.expires > Date.now() + 60_000 || !credential.refresh) {
 		return credential.access;
 	}
@@ -114,7 +127,7 @@ async function call(
 	return { status: response.status, ms: Date.now() - started, body, headers };
 }
 
-type CatalogModel = { id: string; endpoints: string[]; billing: unknown; picker: unknown; policy: unknown };
+type CatalogModel = { id: string; endpoints: string[]; billing: unknown; picker: unknown; policy: unknown; toolCalls: unknown };
 
 function readCatalog(body: unknown): CatalogModel[] {
 	const data = isRecord(body) && Array.isArray(body.data) ? body.data : [];
@@ -124,15 +137,24 @@ function readCatalog(body: unknown): CatalogModel[] {
 		billing: model.billing,
 		picker: model.model_picker_enabled,
 		policy: isRecord(model.policy) ? model.policy.state : undefined,
+		toolCalls: isRecord(model.capabilities) && isRecord(model.capabilities.supports) ? model.capabilities.supports.tool_calls : undefined,
 	}));
 }
 
-// The extension's rule: a model that lists only /chat/completions runs there, a model that lists ws:/responses runs
-// on its -ws entry, and anything else (such as /chat/completions plus /responses without ws) is out of reach.
-function reachable(model: CatalogModel): "chat" | "ws" | undefined {
-	if (model.endpoints.includes("ws:/responses")) return "ws";
-	if (model.endpoints.includes("/chat/completions") && !model.endpoints.some((e) => e.includes("/responses"))) return "chat";
-	return undefined;
+// The transport this provider uses for a model, or why it cannot reach it. Mirrors `readCatalogRoutes` and the
+// built-in catalog check in `index.ts`: a model that lists /responses never runs on Chat Completions (#11), and a
+// Responses model runs on its WebSocket entry.
+function reachable(model: CatalogModel, available: ReadonlySet<string> | undefined, builtin: ReadonlyMap<string, { chat: boolean; responses: boolean }>): string {
+	if (model.policy === "disabled") return "none:policy-disabled";
+	if (model.toolCalls === false) return "none:no-tool-calls";
+	if (available && !available.has(model.id)) return "none:not-in-credential";
+	const known = builtin.get(model.id);
+	if (!known) return "none:not-in-pi-catalog";
+	if (known.responses && model.endpoints.includes("ws:/responses")) return "ws";
+	if (known.chat || !known.responses) {
+		if (model.endpoints.includes("/chat/completions") && !model.endpoints.includes("/responses")) return "chat";
+	}
+	return "none:no-endpoint";
 }
 
 function summarizeRoute(result: Awaited<ReturnType<typeof call>>) {
@@ -162,6 +184,36 @@ function summarizeRoute(result: Awaited<ReturnType<typeof call>>) {
 	};
 }
 
+// Sends one Responses request over the provider's own WebSocket transport and keeps the final usage.
+async function viaWebSocket(base: string, token: string, modelId: string, headers: Record<string, string>): Promise<Json> {
+	const fetchWs = copilotResponsesWebSocketFetch(`${base}/`, modelId);
+	try {
+		const response = await fetchWs(`${base}/responses`, {
+			method: "POST",
+			headers: { ...COPILOT_HEADERS, Authorization: `Bearer ${token}`, "Content-Type": "application/json", ...headers },
+			body: JSON.stringify({ model: modelId, input: BILL_PROMPT, stream: true, reasoning: { effort: "low" }, store: false }),
+			signal: AbortSignal.timeout(120_000),
+		});
+		const text = await response.text();
+		const events = text
+			.split("\n\n")
+			.map((chunk) => chunk.replace(/^data: /gm, ""))
+			.flatMap((chunk) => {
+				try {
+					const event: unknown = JSON.parse(chunk);
+					return isRecord(event) ? [event] : [];
+				} catch {
+					return [];
+				}
+			});
+		const last = events.findLast((event) => event.type === "response.completed" || event.type === "response.failed" || event.type === "error");
+		const result = last && isRecord(last.response) ? last.response : undefined;
+		return { status: response.status, finalEvent: last?.type, usage: result?.usage, error: last?.type === "response.completed" ? undefined : redact(last) };
+	} catch (error) {
+		return { error: error instanceof Error ? error.message : String(error) };
+	}
+}
+
 async function main() {
 	const credential = loadCredential();
 	const token = await freshToken(credential);
@@ -172,12 +224,22 @@ async function main() {
 	// 1. Catalog: billing fields per model, including any auto_discount VS Code reads.
 	const models = await call(base, token, "/models", { apiVersion: "2026-06-01" });
 	const catalog = readCatalog(models.body);
+	const copilot = builtinProviders().find((provider) => provider.id === "github-copilot");
+	const builtin = new Map(
+		(copilot?.getModels() ?? []).map((model) => [
+			model.id,
+			{ chat: hasApi(model, "openai-completions") || hasApi(model, "anthropic-messages"), responses: hasApi(model, "openai-responses") },
+		]),
+	);
+	const available = credential.availableModelIds ? new Set(credential.availableModelIds) : undefined;
+	const reachOf = new Map(catalog.map((model) => [model.id, reachable(model, available, builtin)]));
 	report.catalog = {
 		status: models.status,
-		models: catalog.map((model) => ({ ...model, reach: reachable(model) ?? "none" })),
+		credentialListsModels: available !== undefined,
+		models: catalog.map((model) => ({ ...model, reach: reachOf.get(model.id) })),
 	};
-	const reach = catalog.filter((model) => reachable(model) && model.picker !== false && model.policy !== "disabled");
-	const reachIds = reach.map((model) => model.id);
+	const reachIds = catalog.filter((model) => !reachOf.get(model.id)?.startsWith("none")).map((model) => model.id);
+	report.reachable = reachIds;
 
 	// 2. POST /auto per tier. Routing only; no model runs.
 	const tokens = new Map<string, string>();
@@ -243,29 +305,30 @@ async function main() {
 				continue;
 			}
 			const headers = { "Copilot-Session-Token": sessionToken, "X-Initiator": "user", "Openai-Intent": "conversation-edits" };
-			const chat = model.endpoints.includes("/chat/completions");
+			const transport = reachOf.get(model.id);
 			const at = new Date().toISOString();
-			const result = chat
-				? await call(base, token, "/chat/completions", {
-						body: { model: model.id, messages: [{ role: "user", content: BILL_PROMPT }], stream: false },
-						headers,
-					})
-				: await call(base, token, "/responses", {
-						body: { model: model.id, input: BILL_PROMPT, stream: false, reasoning: { effort: "low" } },
-						headers,
-					});
-			const body = isRecord(result.body) ? result.body : undefined;
-			runs.push({
-				route: name,
-				model: model.id,
-				path: chat ? "/chat/completions" : "/responses",
-				at,
-				status: result.status,
-				headers: result.headers,
-				usage: body?.usage,
-				keys: body ? Object.keys(body) : undefined,
-				error: result.status >= 400 ? redact(result.body) : undefined,
-			});
+			if (transport === "chat") {
+				const result = await call(base, token, "/chat/completions", {
+					body: { model: model.id, messages: [{ role: "user", content: BILL_PROMPT }], stream: false },
+					headers,
+				});
+				const body = isRecord(result.body) ? result.body : undefined;
+				runs.push({
+					route: name,
+					model: model.id,
+					path: "/chat/completions",
+					at,
+					status: result.status,
+					headers: result.headers,
+					usage: body?.usage,
+					keys: body ? Object.keys(body) : undefined,
+					error: result.status >= 400 ? redact(result.body) : undefined,
+				});
+			} else if (transport === "ws") {
+				runs.push({ route: name, model: model.id, path: "ws:/responses", at, ...(await viaWebSocket(base, token, model.id, headers)) });
+			} else {
+				runs.push({ route: name, model: model.id, skipped: `provider cannot reach it (${transport})` });
+			}
 		}
 		report.billed = runs;
 	}
