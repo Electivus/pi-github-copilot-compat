@@ -167,6 +167,9 @@ function summarizeRoute(result: Awaited<ReturnType<typeof call>>) {
 		keys: body ? Object.keys(body) : undefined,
 		selectedModel: selected?.id ?? body?.selected_model,
 		selectedBilling: selected?.billing,
+		selectedKeys: selected ? Object.keys(selected) : undefined,
+		selectedEndpoints: selected?.supported_endpoints,
+		selectedSupports: isRecord(selected?.capabilities) ? selected.capabilities.supports : undefined,
 		discountedCosts: body?.discounted_costs,
 		hydraScores: body?.hydra_scores,
 		availableModels: body?.available_models,
@@ -206,9 +209,9 @@ async function viaWebSocket(base: string, token: string, modelId: string, header
 					return [];
 				}
 			});
-		const last = events.findLast((event) => event.type === "response.completed" || event.type === "response.failed" || event.type === "error");
+		const last = events.findLast((event) => ["response.completed", "response.incomplete", "response.failed", "error"].includes(String(event.type)));
 		const result = last && isRecord(last.response) ? last.response : undefined;
-		return { status: response.status, finalEvent: last?.type, usage: result?.usage, error: last?.type === "response.completed" ? undefined : redact(last) };
+		return { status: response.status, finalEvent: last?.type, usage: result?.usage, incomplete: result?.incomplete_details, error: last?.type === "response.completed" || last?.type === "response.incomplete" ? undefined : redact(last) };
 	} catch (error) {
 		return { error: error instanceof Error ? error.message : String(error) };
 	}
