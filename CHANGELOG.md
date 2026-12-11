@@ -1,10 +1,19 @@
 # Changelog
 
-## [0.16.0]
+## [0.17.0]
 
 ### Added
 
 - The footer line now adds what the session's replies cost, such as `Copilot premium requests unlimited · 0.02 AIU this session`, from the `copilot_usage.total_nano_aiu` that Copilot lists on each Chat Completions reply and on the WebSocket's `response.completed` frame. Until now an account without a fixed allowance saw the same line for the whole session. Measured on December 11, 2026, directly against the API with Pi's credential on a Copilot Business account billed by token: the WebSocket frame reported an unlimited allowance (`entitlement: "-1"`, 100% left) and 22225000 nano AIU for a short reply, and Chat Completions replies on `gemini-4-neon` carried no quota header. The footer is checked offline against Pi 1.9.1 with that frame by the test `an account without a fixed allowance sees what each session's replies cost move with every reply`. See [Allowance and error hints](README.md#allowance-and-error-hints).
+- Each Chat Completions chunk is read for `copilot_quota_snapshots` too, in case Copilot sends them there; a new session shows its own cost, or clears the line.
+
+## [0.16.0]
+
+### Added
+
+- Every `-ws` entry declares a five-minute prompt cache lifetime under short retention, so Pi's cache warming can keep its cache. Until now only Claude on Chat Completions declared one. Long retention declares none. See [Cache warming](README.md#cache-warming).
+- A warm, or any request Pi sends with `disableContinuation`, goes whole on a WebSocket of its own and leaves the session's socket and continuation as they were. Shown offline against Pi 1.9.1 by the test `a WebSocket model declares a five-minute cache, and Pi's warm leaves the session's continuation alone`.
+- The five minutes are a floor. Measured on a Copilot Business account on December 11, 2026, on `gpt-6-luna-ws` through Pi 1.8.0, one run per interval: a repeated 31,500-token prompt sent on a new socket read the whole prompt from the cache after 15, 270, 330 and 600 seconds, and so did a warm sent with Pi's own options at 270 seconds. Where the entry expires was not measured.
 
 ## [0.15.0]
 

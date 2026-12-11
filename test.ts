@@ -4,6 +4,8 @@ import {
 	type Api,
 	type Context,
 	createModels,
+	getCacheWarmingRequestOptions,
+	getPromptCacheTtlMs,
 	InMemoryCredentialStore,
 	isContextOverflow,
 	isRetryableAssistantError,
@@ -1063,6 +1065,91 @@ test("a WebSocket model sends a thinking level change as configuration_update it
 	// Copilot drops the prompt cache when reasoning.effort changes, so both frames carry the same one.
 	assert.ok(frames[0].reasoning?.effort);
 	assert.equal(frames[1].reasoning?.effort, frames[0].reasoning?.effort);
+});
+
+test("a WebSocket model declares a five-minute cache, and Pi's warm leaves the session's continuation alone", async (t) => {
+	const { provider, credentials, models } = setup();
+	await credentials.modify(provider.id, async () =>
+		fakeCredential({
+			availableModelIds: [websocketOnly],
+			chatCompletionsModelIds: [],
+			webSocketModelIds: [websocketOnly],
+		}),
+	);
+	const [model] = await models.getAvailable(provider.id);
+	assert.equal(model.id, websocketAlias);
+	assert.deepEqual(model.promptCache, { short: 300 });
+	assert.equal(getPromptCacheTtlMs(model, { cacheRetention: "short" }), 300_000);
+	assert.equal(getPromptCacheTtlMs(model, { cacheRetention: "long" }), undefined);
+	assert.equal(getPromptCacheTtlMs(model, { cacheRetention: "none" }), undefined);
+
+	type Frame = { prompt_cache_key?: string; max_output_tokens?: number; previous_response_id?: string; input: unknown[] };
+	const frames: Frame[] = [];
+	let connected = 0;
+	let replies = 0;
+	class FixtureSocket extends EventTarget {
+		readonly readyState = 1;
+
+		constructor() {
+			super();
+			connected++;
+			queueMicrotask(() => this.dispatchEvent(new Event("open")));
+		}
+
+		send(frame: string) {
+			frames.push(JSON.parse(frame));
+			const n = ++replies;
+			const call = { type: "function_call", id: `fc_${n}`, call_id: `call_${n}`, name: "look_up", arguments: "{}" };
+			queueMicrotask(() => {
+				for (const event of [
+					{ type: "response.output_item.done", output_index: 0, item: call },
+					{ type: "response.completed", response: { id: `resp_${n}`, status: "completed", output: [call] } },
+				]) {
+					this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(event) }));
+				}
+			});
+		}
+
+		close() {}
+	}
+	const nativeSocket = globalThis.WebSocket;
+	Object.defineProperty(globalThis, "WebSocket", { value: FixtureSocket });
+	t.after(() => {
+		closeCopilotWebSocketSessions();
+		Object.defineProperty(globalThis, "WebSocket", { value: nativeSocket });
+	});
+	const fetch: typeof globalThis.fetch = () => Promise.reject(new Error("Unexpected HTTPS request"));
+	const signal = AbortSignal.timeout(5_000);
+	const options = { fetch, signal, reasoning: "high" as const, sessionId: "session-warm" };
+	const context: Context = {
+		messages: [{ role: "user", content: "Use the tool", timestamp: 0 }],
+		tools: [{ name: "look_up", description: "Look up", parameters: { type: "object", properties: {} } }],
+	};
+
+	const first = await models.completeSimple(model, context, options);
+	assert.equal(first.stopReason, "toolUse", first.errorMessage ?? "unexpected stop reason");
+	// Pi's cache warmer repeats the request it warms with these options.
+	const warm = await models.completeSimple(model, context, getCacheWarmingRequestOptions(options, signal));
+	assert.notEqual(warm.stopReason, "error", warm.errorMessage);
+	context.messages.push(first, {
+		role: "toolResult",
+		toolCallId: "call_1|fc_1",
+		toolName: "look_up",
+		content: [{ type: "text", text: "found" }],
+		isError: false,
+		timestamp: 1,
+	});
+	await models.completeSimple(model, context, options);
+
+	// The warm went whole on a socket of its own, under the session's cache key, with Pi's minimum output cap.
+	assert.equal(frames[1].previous_response_id, undefined);
+	assert.deepEqual(frames[1].input, frames[0].input);
+	assert.equal(frames[1].prompt_cache_key, "session-warm");
+	assert.equal(frames[1].prompt_cache_key, frames[0].prompt_cache_key);
+	assert.equal(frames[1].max_output_tokens, 16);
+	// The next real request continues the first one on the session's socket.
+	assert.equal(frames[2].previous_response_id, "resp_1");
+	assert.equal(connected, 2);
 });
 
 test("a session's next request on a WebSocket model sends only the new items on the same socket", async (t) => {
