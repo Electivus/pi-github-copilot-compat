@@ -15,7 +15,7 @@ const image = (tag: string, bytes: number) => ({
 
 const user = (content: UserMessage["content"]): UserMessage => ({ role: "user", content, timestamp: 0 });
 
-const reply = (toolCall?: { id: string; path: string }): AssistantMessage => ({
+const reply = (toolCall?: { id: string; path: string }, failed?: "error" | "aborted"): AssistantMessage => ({
 	role: "assistant",
 	content: toolCall
 		? [{ type: "toolCall", id: toolCall.id, name: "read", arguments: { path: toolCall.path } }]
@@ -31,7 +31,7 @@ const reply = (toolCall?: { id: string; path: string }): AssistantMessage => ({
 		totalTokens: 0,
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 	},
-	stopReason: toolCall ? "toolUse" : "stop",
+	stopReason: failed ?? (toolCall ? "toolUse" : "stop"),
 	timestamp: 0,
 });
 
@@ -138,6 +138,17 @@ test("the size counts UTF-8 bytes, so text outside ASCII starts a trim", () => {
 		user("\u754c".repeat(800_000)),
 	]);
 	assert.deepEqual(imageTags(withinBodyLimit(context).messages), []);
+});
+
+test("a failed or aborted turn does not count as having seen an image", () => {
+	for (const failed of ["error", "aborted"] as const) {
+		const context = transcript([
+			user([{ type: "text", text: "This one" }, image("p1", 3 * MiB)]),
+			reply(undefined, failed),
+			user("x".repeat(2 * MiB)),
+		]);
+		assert.equal(withinBodyLimit(context), context, failed);
+	}
 });
 
 test("images the model has not seen are sent even past the limit", () => {

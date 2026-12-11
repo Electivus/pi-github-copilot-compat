@@ -16,7 +16,7 @@ type Image = { message: number; block: number; bytes: number; seen: boolean; dro
 
 /**
  * The context with the oldest images the model has already seen left out, when the request would pass Copilot's
- * body limit. An image counts as seen once an assistant message follows it. Each decision depends only on the
+ * body limit. An image counts as seen once an assistant message that did not fail or abort follows it. Each decision depends only on the
  * messages before it, so an image left out once stays out, and images leave in batches: the requests between two
  * trims keep the same prefix and the prompt cache. When text alone keeps the request
  * over the limit, every seen image leaves. Images the model has not seen are always sent. The session keeps
@@ -27,7 +27,10 @@ export function withinBodyLimit(context: TranscriptContext): TranscriptContext {
 	let bytes = 0;
 	let imageBytes = 0;
 	context.messages.forEach((message, index) => {
-		if (message.role === "assistant") for (const image of images) image.seen = true;
+		// A failed or aborted turn, such as Copilot's 413, may never have reached the model.
+		if (message.role === "assistant" && message.stopReason !== "error" && message.stopReason !== "aborted") {
+			for (const image of images) image.seen = true;
+		}
 		// The body goes out as UTF-8, where a character outside ASCII takes two to four bytes.
 		bytes += Buffer.byteLength(JSON.stringify(message), "utf8");
 		if (message.role === "user" || message.role === "toolResult") {
