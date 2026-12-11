@@ -318,16 +318,20 @@ async function main() {
 		const plan: [string, string | undefined][] = [
 			["balance+fusion", routeModel("balance+fusion")],
 			["intelligence+fusion", routeModel("intelligence+fusion")],
-			["models/session", intentPick],
+			billTokens > 0 ? ["list-price", routeModel("balance+fusion")] : ["models/session", intentPick],
 		];
 		for (const [name, modelId] of plan) {
 			const sessionToken = tokens.get(name);
 			const model = catalog.find((entry) => entry.id === modelId);
-			if (!sessionToken || !model) {
+			if ((!sessionToken && name !== "list-price") || !model) {
 				runs.push({ route: name, model: modelId ?? null, skipped: "no token or no model" });
 				continue;
 			}
-			const headers = { "Copilot-Session-Token": sessionToken, "X-Initiator": "user", "Openai-Intent": "conversation-edits" };
+			const headers: Record<string, string> = {
+				...(sessionToken ? { "Copilot-Session-Token": sessionToken } : {}),
+				"X-Initiator": "user",
+				"Openai-Intent": "conversation-edits",
+			};
 			const transport = reachOf.get(model.id);
 			const at = new Date().toISOString();
 			if (transport === "chat") {

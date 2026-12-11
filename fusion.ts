@@ -1,5 +1,16 @@
 export const FUSION_MODEL_ID = "fusion";
 
+// The `/auto` tier of each Fusion effort. Copilot bills a request with a token from `balance` as Fusion (Standard) and
+// one from `intelligence` as Fusion (High); it rejects `efficiency` with `fusion: true`.
+export type FusionTier = "balance" | "intelligence";
+
+export type FusionEffort = { id: string; name: string; tier: FusionTier };
+
+export const FUSION_EFFORTS: readonly FusionEffort[] = [
+	{ id: FUSION_MODEL_ID, name: "Copilot Fusion (Standard)", tier: "balance" },
+	{ id: "fusion-high", name: "Copilot Fusion (High)", tier: "intelligence" },
+];
+
 // Some corporate proxies block a large upload on every path except /chat/completions.
 const PROMPT_LIMIT = 2_000;
 const TIMEOUT_MS = 5_000;
@@ -40,7 +51,7 @@ export type FusionRouter = {
 	forget(sessionId: string): void;
 };
 
-export function createFusionRouter(): FusionRouter {
+export function createFusionRouter(tier: FusionTier = "balance"): FusionRouter {
 	const sessions = new Map<string, Session>();
 	const track = (sessionId: string, route: Promise<Route>, onFailure: Session | undefined) => {
 		const routing: Session = { state: "routing", route };
@@ -62,17 +73,17 @@ export function createFusionRouter(): FusionRouter {
 			const session = sessions.get(sessionId);
 			if (session?.state === "routing") return session.route;
 			if (!session || Date.now() >= session.route.expiresAt - RENEW_BEFORE_MS) {
-				return track(sessionId, requestRoute(request), undefined);
+				return track(sessionId, requestRoute(request, tier), undefined);
 			}
 			switch (session.state) {
 				case "ready":
 					// VS Code routes again when a turn brings an image and the session's model may not read it.
 					if (request.hasImage && !seesImages(session.route)) {
-						return track(sessionId, routeAgain(session.route, request), session);
+						return track(sessionId, routeAgain(session.route, request, tier), session);
 					}
 					return session.route;
 				case "compacted":
-					return track(sessionId, routeAgain(session.route, request), session);
+					return track(sessionId, routeAgain(session.route, request, tier), session);
 			}
 		},
 		compacted(sessionId) {
@@ -94,17 +105,17 @@ function seesImages(route: Route): boolean {
 	return route.vision ?? route.withImage;
 }
 
-async function routeAgain(previous: Route, request: RoutingRequest): Promise<Route> {
+async function routeAgain(previous: Route, request: RoutingRequest, tier: FusionTier): Promise<Route> {
 	try {
-		return await requestRoute(request);
+		return await requestRoute(request, tier);
 	} catch (error) {
 		if (request.signal?.aborted) throw error;
 		return previous;
 	}
 }
 
-async function requestRoute(request: RoutingRequest): Promise<Route> {
-	const route = await select(request);
+async function requestRoute(request: RoutingRequest, tier: FusionTier): Promise<Route> {
+	const route = await select(request, tier);
 	if (!request.reachable(route)) {
 		throw new Error(
 			`Copilot Fusion picked ${route.modelId}, which this provider cannot reach. Pick another model for this turn.`,
@@ -113,7 +124,7 @@ async function requestRoute(request: RoutingRequest): Promise<Route> {
 	return route;
 }
 
-async function select({ origin, headers, prompt, hasImage, signal }: RoutingRequest): Promise<Route> {
+async function select({ origin, headers, prompt, hasImage, signal }: RoutingRequest, tier: FusionTier): Promise<Route> {
 	const url = URL.parse("/auto", origin);
 	if (url?.protocol !== "https:") throw new Error("Fusion routing requires an HTTPS origin");
 	const timeout = AbortSignal.timeout(TIMEOUT_MS);
@@ -124,7 +135,7 @@ async function select({ origin, headers, prompt, hasImage, signal }: RoutingRequ
 			headers: { ...headers, "Content-Type": "application/json", "X-GitHub-Api-Version": "2026-09-21" },
 			body: JSON.stringify({
 				prompt: Array.from(prompt).slice(0, PROMPT_LIMIT).join(""),
-				tier: "balance",
+				tier,
 				fusion: true,
 				...(hasImage ? { has_image: true } : {}),
 			}),

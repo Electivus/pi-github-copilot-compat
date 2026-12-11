@@ -27,7 +27,7 @@ import { calculateCost, lazyStream, openAICompletionsApi, openAIResponsesApi } f
 import { clampThinkingLevel, createProvider, hasApi } from "@earendil-works/pi-ai/models";
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
 import type { ExtensionAPI, ExtensionContext, ExtensionVirtualModel } from "@earendil-works/pi-coding-agent";
-import { createFusionRouter, FUSION_MODEL_ID, type FusionRouter, type Route } from "./fusion.ts";
+import { createFusionRouter, FUSION_EFFORTS, type FusionEffort, type FusionRouter, type Route } from "./fusion.ts";
 import { withinBodyLimit } from "./images.ts";
 import { type CopilotQuota, formatQuota, quotaFromHeaders, quotaFromStreamEvent, withHint } from "./quota.ts";
 import { closeCopilotWebSocketSessions, copilotResponsesWebSocketFetch } from "./websocket.ts";
@@ -85,8 +85,14 @@ export type CopilotCompatProvider = Provider<CopilotApi> & {
 };
 
 export default function (pi: ExtensionAPI) {
-	const fusion = createFusionRouter();
-	const provider = createCopilotCompatProvider(fusion);
+	// One router per Fusion effort. Selecting one effort ends the other's route, so at most one holds a session.
+	const efforts = FUSION_EFFORTS.map((effort) => ({ effort, router: createFusionRouter(effort.tier) }));
+	const provider = createCopilotCompatProvider({
+		liveRoute: (sessionId) => efforts.map(({ router }) => router.liveRoute(sessionId)).find(Boolean),
+	});
+	const registerFusion = () => {
+		for (const { effort, router } of efforts) pi.registerVirtualModel(fusionModel(provider, router, limits, effort));
+	};
 	let limits = provider.fusionLimits();
 	pi.registerProvider({
 		...provider,
@@ -97,15 +103,19 @@ export default function (pi: ExtensionAPI) {
 			const next = provider.fusionLimits();
 			if (next.contextWindow === limits.contextWindow && next.maxTokens === limits.maxTokens) return;
 			limits = next;
-			pi.registerVirtualModel(fusionModel(provider, fusion, limits));
+			registerFusion();
 		},
 	});
-	pi.registerVirtualModel(fusionModel(provider, fusion, limits));
+	registerFusion();
 	// A `-ws` model keeps its socket between requests of a session. Pi closes it when the session ends.
 	registerSessionResourceCleanup(closeCopilotWebSocketSessions);
-	pi.on("session_compact", (_event, ctx) => fusion.compacted(ctx.sessionManager.getSessionId()));
+	pi.on("session_compact", (_event, ctx) => {
+		for (const { router } of efforts) router.compacted(ctx.sessionManager.getSessionId());
+	});
 	pi.on("model_select", ({ model }, ctx) => {
-		if (model.provider !== id || model.id !== FUSION_MODEL_ID) fusion.forget(ctx.sessionManager.getSessionId());
+		for (const { effort, router } of efforts) {
+			if (model.provider !== id || model.id !== effort.id) router.forget(ctx.sessionManager.getSessionId());
+		}
 		if (model.provider !== id && ctx.hasUI) ctx.ui.setStatus(QUOTA_STATUS_KEY, undefined);
 	});
 	// Usage extensions for Copilot look for the native provider's ID, so this provider shows its own allowance.
@@ -122,7 +132,9 @@ export default function (pi: ExtensionAPI) {
 	});
 }
 
-export function createCopilotCompatProvider(fusion: FusionRouter = createFusionRouter()): CopilotCompatProvider {
+export function createCopilotCompatProvider(
+	fusion: Pick<FusionRouter, "liveRoute"> = createFusionRouter(),
+): CopilotCompatProvider {
 	const copilot = builtinProviders().find((provider) => provider.id === "github-copilot");
 	const oauth = copilot?.auth.oauth;
 	if (!copilot || !oauth) throw new Error("Built-in GitHub Copilot OAuth is unavailable");
@@ -326,12 +338,17 @@ export function createCopilotCompatProvider(fusion: FusionRouter = createFusionR
 
 // Pi asks `route` for a model before each request of a session whose selection is `fusion`, and sends the request
 // to the model it returns with the session's ID, so the provider finds the session's token.
-function fusionModel(provider: CopilotCompatProvider, fusion: FusionRouter, limits: FusionLimits): ExtensionVirtualModel {
+function fusionModel(
+	provider: CopilotCompatProvider,
+	fusion: FusionRouter,
+	limits: FusionLimits,
+	effort: FusionEffort,
+): ExtensionVirtualModel {
 	const webSocket = plainWebSocketModels(provider.getModels());
 	return {
 		provider: id,
-		id: FUSION_MODEL_ID,
-		name: "Copilot Fusion (Standard)",
+		id: effort.id,
+		name: effort.name,
 		thinkingLevels: ["off", ...EFFORT_LEVELS],
 		...limits,
 		async route(request, ctx) {
