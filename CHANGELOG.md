@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.11.0]
+
+### Added
+
+- Every `-ws` entry declares a five-minute prompt cache lifetime under short retention, so Pi's cache warming can keep its cache. Until now only Claude on Chat Completions declared one. The lifetime comes from OpenAI's documentation for the Responses API, not from a measurement on Copilot. Long retention declares none. See [Cache warming](README.md#cache-warming).
+- Checked offline against Pi 1.8.0 with a fake socket: a warm repeats the request with the same `prompt_cache_key` and input, and Pi sends it with `max_output_tokens` 16.
+
 ## [0.10.2]
 
 ### Fixed

@@ -157,6 +157,24 @@ So long retention costs more per write and pays off when a session has pauses ov
 
 Converted Claude models also declare these two lifetimes, which makes them eligible for Pi's cache warming under any retention. Pi's `cacheWarming` setting is `"idle"` by default, so warming is on unless you turn it off. Each warm repeats the last request with a one-token output cap; when measured, that request read the whole prompt from the cache, so it is billed at the cache-read price plus one output token.
 
+### Cache warming
+
+Pi warms a prompt cache only on a model that declares how long the cache lasts. Pi's built-in catalog declares no lifetime for Copilot's GPT models, so this extension declares one on every `-ws` entry:
+
+| Entry | Short retention (default) | Long retention |
+| --- | --- | --- |
+| Claude on Chat Completions | 5 minutes | 1 hour |
+| `-ws` (Responses over WebSocket) | 5 minutes | none |
+| Gemini and other models Copilot serves on Chat Completions | none | none |
+
+The five minutes on `-ws` entries come from [OpenAI's prompt caching guide](https://developers.openai.com/api/docs/guides/prompt-caching), which says an in-memory entry typically stays for around 5 to 10 minutes of inactivity. They were not measured on Copilot. Pi sends the next warm at 90% of the lifetime, so if Copilot drops the entry sooner, a warm writes the prompt again at the cache write price instead of reading it.
+
+With long retention, Pi asks the Responses API for `prompt_cache_retention: "24h"`. OpenAI's guide says such an entry typically stays for around 30 minutes and up to 24 hours. Nothing measured says how Copilot treats that field, so the `-ws` entries declare no lifetime for long retention and Pi does not warm them under it.
+
+A warm on a `-ws` entry repeats the last request on a new WebSocket with the same `prompt_cache_key`, the same input and no `previous_response_id`. Pi raises its one-token output cap to 16, the Responses API's minimum, so a warm can bill up to 16 output tokens. The offline test `a WebSocket model declares a five-minute cache, and Pi's warm repeats its request with the same cache key` in `test.ts` checks this against Pi 1.8.0 with a fake socket. It does not show what Copilot caches or bills.
+
+Pi decides when to warm, and only when it expects to save at least USD 0.05, by its own estimate. Pi does not warm the requests of `fusion`, because Pi warms only requests on the model the session selected, and `fusion` routes each one to another model. Set `"cacheWarming": "off"` in Pi's global settings to turn warming off.
+
 ## Copilot Fusion
 
 The model `fusion`, listed as **Copilot Fusion (Standard)**, lets Copilot pick the model for a session. It is a Pi virtual model. Before each request of a session whose selection is `fusion`, Pi asks the extension which model to use. On the first request of a session, the extension sends the last user message to Copilot's `/auto` endpoint. Copilot answers with a model and a session token. Every request of the session then runs on that model's entry in this provider and carries the token. Each reply names the routed model, and Pi's footer shows it next to the selection, as in `fusion • high → gpt-6-luna-ws • high`.

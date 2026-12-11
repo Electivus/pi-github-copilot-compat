@@ -3,6 +3,8 @@ import { test } from "node:test";
 import {
 	type Context,
 	createModels,
+	getCacheWarmingRequestOptions,
+	getPromptCacheTtlMs,
 	InMemoryCredentialStore,
 	ModelsError,
 	type OAuthCredential,
@@ -730,6 +732,74 @@ test("a WebSocket model sends a thinking level change as configuration_update it
 	// Copilot drops the prompt cache when reasoning.effort changes, so both frames carry the same one.
 	assert.ok(frames[0].reasoning?.effort);
 	assert.equal(frames[1].reasoning?.effort, frames[0].reasoning?.effort);
+});
+
+test("a WebSocket model declares a five-minute cache, and Pi's warm repeats its request with the same cache key", async (t) => {
+	const { provider, credentials, models } = setup();
+	await credentials.modify(provider.id, async () =>
+		fakeCredential({
+			availableModelIds: [websocketOnly],
+			chatCompletionsModelIds: [],
+			webSocketModelIds: [websocketOnly],
+		}),
+	);
+	const [model] = await models.getAvailable(provider.id);
+	assert.equal(model.id, websocketAlias);
+	assert.deepEqual(model.promptCache, { short: 300 });
+	assert.equal(getPromptCacheTtlMs(model, { cacheRetention: "short" }), 300_000);
+	assert.equal(getPromptCacheTtlMs(model, { cacheRetention: "long" }), undefined);
+	assert.equal(getPromptCacheTtlMs(model, { cacheRetention: "none" }), undefined);
+
+	type Frame = { prompt_cache_key?: string; max_output_tokens?: number; input: unknown[]; previous_response_id?: string };
+	const frames: Frame[] = [];
+	const message = {
+		type: "message",
+		id: "msg_fixture",
+		role: "assistant",
+		status: "completed",
+		content: [{ type: "output_text", text: "ok", annotations: [] }],
+	};
+	class FixtureSocket extends EventTarget {
+		constructor() {
+			super();
+			queueMicrotask(() => this.dispatchEvent(new Event("open")));
+		}
+
+		send(frame: string) {
+			frames.push(JSON.parse(frame));
+			queueMicrotask(() => {
+				for (const event of [
+					{ type: "response.output_item.added", output_index: 0, item: { ...message, content: [] } },
+					{ type: "response.output_item.done", output_index: 0, item: message },
+					{ type: "response.completed", response: { status: "completed", output: [message] } },
+				]) {
+					this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(event) }));
+				}
+			});
+		}
+
+		close() {}
+	}
+	const nativeSocket = globalThis.WebSocket;
+	Object.defineProperty(globalThis, "WebSocket", { value: FixtureSocket });
+	t.after(() => Object.defineProperty(globalThis, "WebSocket", { value: nativeSocket }));
+	const fetch: typeof globalThis.fetch = () => Promise.reject(new Error("Unexpected HTTPS request"));
+	const signal = AbortSignal.timeout(5_000);
+	const context: Context = { messages: [{ role: "user", content: "Hello", timestamp: 0 }] };
+	const options = { fetch, signal, sessionId: "fake-session", reasoning: "high" as const };
+	const reply = await models.completeSimple(model, context, options);
+	assert.equal(reply.stopReason, "stop", reply.errorMessage ?? "unexpected stop reason");
+	// Pi's cache warmer sends the same request with these options.
+	const warm = await models.completeSimple(model, context, getCacheWarmingRequestOptions(options, signal));
+	assert.equal(warm.stopReason, "stop", warm.errorMessage ?? "unexpected stop reason");
+
+	assert.equal(frames.length, 2);
+	assert.equal(frames[0].prompt_cache_key, "fake-session");
+	assert.equal(frames[1].prompt_cache_key, frames[0].prompt_cache_key);
+	assert.deepEqual(frames[1].input, frames[0].input);
+	assert.equal(frames[1].previous_response_id, undefined);
+	// Pi raises the warm's one-token cap to the Responses API's minimum.
+	assert.equal(frames[1].max_output_tokens, 16);
 });
 
 const opus = "claude-opus-5.5";
