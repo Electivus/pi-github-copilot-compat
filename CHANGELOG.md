@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.13.0]
+
+### Added
+
+- Each model's image size limit now comes from Copilot's `/models` catalog for your account, when it lists `capabilities.limits.vision`. Pi resizes a new image until its base64 fits the smaller of Pi's 4.5 MiB and the catalog's `max_prompt_image_size`. The catalog's `max_prompt_images` becomes `inputLimits.images.maxPerMessage`, which Pi 1.9.1 does not act on yet. A credential from 0.12.1 or earlier keeps Pi's limits until its next refresh or login. See [Images](README.md#images).
+- A request whose session passes 4.5 MiB leaves out the oldest images that the model has already seen, until the remaining images fit 2.5 MiB and the request is back under 4.5 MiB, so it stays under Copilot's 5 MiB body limit. Until now Copilot answered such a request with HTTP 413, Pi compacted, and the next request was as large. Each image left out becomes a note, the session keeps it, and images the model has not seen are always sent. The 5 MiB limit comes from VS Code's Copilot Chat source and a third-party measurement, not from a run here.
+- Both checked offline against Pi 1.9.1 with a made-up catalog and made-up sessions, not on a live account.
+
 ## [0.12.1]
 
 ### Fixed

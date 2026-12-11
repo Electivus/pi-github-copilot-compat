@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+	type Api,
 	type Context,
 	createModels,
 	InMemoryCredentialStore,
 	isContextOverflow,
 	isRetryableAssistantError,
+	type Model,
 	ModelsError,
 	type OAuthCredential,
 } from "@earendil-works/pi-ai";
@@ -406,6 +408,118 @@ test("a fuzzy model pattern picks a model's default size over its -long entry", 
 		const resolved = resolveCliModel({ cliModel, modelRuntime });
 		assert.equal(resolved.model?.id, websocketAlias, cliModel);
 	}
+});
+
+// A session that read six 1 MiB screenshots, about 6 MiB of base64.
+function screenshotSession(model: Model<Api>): Context {
+	const context: Context = { messages: [{ role: "user", timestamp: 0, content: "Read the screenshots" }] };
+	for (let turn = 0; turn < 6; turn++) {
+		const id = `call-${turn}`;
+		context.messages.push(
+			{
+				role: "assistant",
+				content: [{ type: "toolCall", id, name: "read", arguments: { path: `shot-${turn}.png` } }],
+				api: model.api,
+				provider: model.provider,
+				model: model.id,
+				usage: {
+					input: 0,
+					output: 0,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 0,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				stopReason: "toolUse",
+				timestamp: 0,
+			},
+			{
+				role: "toolResult",
+				toolCallId: id,
+				toolName: "read",
+				content: [{ type: "image", mimeType: "image/png", data: "A".repeat(1024 * 1024) }],
+				isError: false,
+				timestamp: 0,
+			},
+		);
+	}
+	return context;
+}
+
+const imagesKept = (context: Context) =>
+	context.messages.filter((message) => message.role === "toolResult" && message.content[0]?.type === "image").length;
+
+test("a Chat Completions request leaves seen images out to stay under Copilot's body limit", async () => {
+	const { provider, credentials, models } = setup();
+	await credentials.modify(provider.id, async () => fakeCredential());
+	const model = (await models.getAvailable(provider.id)).find(({ id }) => id === claude);
+	assert.ok(model);
+	const context = screenshotSession(model);
+	const bodies: string[] = [];
+	const fetch: typeof globalThis.fetch = async (input, init) => {
+		bodies.push(await new Request(input, init).text());
+		const chunk = { id: "fake-chunk", choices: [{ index: 0, delta: { content: "ok" }, finish_reason: "stop" }] };
+		return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, {
+			headers: { "Content-Type": "text/event-stream" },
+		});
+	};
+	const reply = await models.completeSimple(model, context, { fetch });
+	assert.equal(reply.stopReason, "stop", reply.errorMessage);
+	const [body] = bodies;
+	assert.ok(body && body.length < 5 * 1024 * 1024, `${body?.length} bytes`);
+	assert.equal(body.split("data:image/png;base64,").length - 1, 3);
+	assert.match(body, /Read shot-0.png again if you need it/);
+	// The session keeps every image.
+	assert.equal(imagesKept(context), 6);
+});
+
+test("a WebSocket request leaves seen images out to stay under Copilot's body limit", async (t) => {
+	const { provider, credentials, models } = setup();
+	await credentials.modify(provider.id, async () =>
+		fakeCredential({ availableModelIds: [websocketOnly], chatCompletionsModelIds: [], webSocketModelIds: [websocketOnly] }),
+	);
+	const [model] = await models.getAvailable(provider.id);
+	assert.equal(model.id, websocketAlias);
+	const frames: string[] = [];
+	const message = {
+		type: "message",
+		id: "msg_fixture",
+		role: "assistant",
+		status: "completed",
+		content: [{ type: "output_text", text: "ok", annotations: [] }],
+	};
+	class FixtureSocket extends EventTarget {
+		constructor() {
+			super();
+			queueMicrotask(() => this.dispatchEvent(new Event("open")));
+		}
+
+		send(frame: string) {
+			frames.push(frame);
+			queueMicrotask(() => {
+				for (const event of [
+					{ type: "response.output_item.added", output_index: 0, item: { ...message, content: [] } },
+					{ type: "response.output_item.done", output_index: 0, item: message },
+					{ type: "response.completed", response: { status: "completed", output: [message] } },
+				]) {
+					this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(event) }));
+				}
+			});
+		}
+
+		close() {}
+	}
+	const nativeSocket = globalThis.WebSocket;
+	Object.defineProperty(globalThis, "WebSocket", { value: FixtureSocket });
+	t.after(() => Object.defineProperty(globalThis, "WebSocket", { value: nativeSocket }));
+	const fetch: typeof globalThis.fetch = () => Promise.reject(new Error("Unexpected HTTPS request"));
+	const context = screenshotSession(model);
+	const reply = await models.completeSimple(model, context, { fetch, signal: AbortSignal.timeout(5_000) });
+	assert.equal(reply.stopReason, "stop", reply.errorMessage);
+	const [frame] = frames;
+	assert.ok(frame && frame.length < 5 * 1024 * 1024, `${frame?.length} bytes`);
+	assert.equal(frame.split("data:image/png;base64,").length - 1, 3);
+	assert.equal(imagesKept(context), 6);
 });
 
 test("sends Claude to Chat Completions with Copilot headers and does not fall back after 403", async () => {
@@ -1163,6 +1277,68 @@ test("Pi lists every variant with the credential's output limit and prices", asy
 	await models.refresh({ allowNetwork: false });
 	assert.equal(models.getModel(provider.id, luna)?.maxTokens, builtin.maxTokens);
 	assert.deepEqual(models.getModel(provider.id, `${luna}-ws-long`)?.cost, builtin.cost);
+});
+
+test("a refresh stores the catalog's vision limits for the models it allows", async (t) => {
+	const oauth = createCopilotCompatProvider().auth.oauth;
+	assert.ok(oauth);
+	const vision = (limits: unknown) => ({ capabilities: { limits: { vision: limits } } });
+	const ids = ["codex", "bytes-only", "count-only", "empty", "denied"];
+	t.mock.method(globalThis, "fetch", async (input: FetchInput, init?: RequestInit) => {
+		const request = new Request(input, init);
+		if (request.url === "https://api.github.com/copilot_internal/v2/token") return tokenResponse(token);
+		assert.equal(request.url, `https://${catalogHost}/models`);
+		if (request.redirect !== "error") return catalogResponse(...ids.map((id) => modelEntry(id)));
+		const media = ["image/jpeg", "image/png"];
+		return catalogResponse(
+			// The shape VS Code's mock Copilot server gives gpt-5.3-codex.
+			{ ...modelEntry("codex", [modelPath]), ...vision({ max_prompt_image_size: 3_145_728, max_prompt_images: 1, supported_media_types: media }) },
+			{ ...modelEntry("bytes-only", [modelPath]), ...vision({ max_prompt_image_size: 1_048_576 }) },
+			{ ...modelEntry("count-only", [modelPath]), ...vision({ max_prompt_images: 5, max_prompt_image_size: 0 }) },
+			{ ...modelEntry("empty", [modelPath]), ...vision({ supported_media_types: media }) },
+			{ ...modelEntry("denied", [modelPath]), ...vision({ max_prompt_images: 1 }), policy: { state: "disabled" } },
+			{ ...modelEntry("unavailable", [modelPath]), ...vision({ max_prompt_images: 1 }) },
+		);
+	});
+	const credential = await oauth.refresh(fakeCredential({ availableModelIds: ids }), AbortSignal.timeout(5_000));
+	assert.deepEqual(credential.imageLimits, {
+		codex: { maxBytes: 3_145_728, maxImages: 1 },
+		"bytes-only": { maxBytes: 1_048_576 },
+		"count-only": { maxImages: 5 },
+	});
+});
+
+test("Pi resizes images for every variant to the credential's vision limits", async () => {
+	const { provider, credentials, models } = setup();
+	const luna = "gpt-6-luna";
+	const native = builtinProviders().find((entry) => entry.id === "github-copilot");
+	const builtin = native?.getModels().find(({ id }) => id === luna);
+	const builtinResize = builtin?.inputLimits?.images?.resize;
+	assert.ok(builtinResize?.maxBytes);
+	await credentials.modify(provider.id, async () =>
+		fakeCredential({ availableModelIds: [luna, opus], imageLimits: { [luna]: { maxBytes: 3_145_728, maxImages: 1 } } }),
+	);
+	await models.refresh({ allowNetwork: false });
+	for (const id of [luna, `${luna}-long`, `${luna}-ws`, `${luna}-ws-long`]) {
+		assert.deepEqual(models.getModel(provider.id, id)?.inputLimits, {
+			images: { resize: { ...builtinResize, maxBytes: 3_145_728 }, maxPerMessage: 1 },
+		});
+	}
+	// A model without vision limits keeps Pi's.
+	const builtinOpus = native?.getModels().find(({ id }) => id === opus);
+	assert.deepEqual(models.getModel(provider.id, opus)?.inputLimits, builtinOpus?.inputLimits);
+
+	// A limit above Pi's default does not raise it.
+	await credentials.modify(provider.id, async () =>
+		fakeCredential({ availableModelIds: [luna], imageLimits: { [luna]: { maxBytes: 20_000_000 } } }),
+	);
+	await models.refresh({ allowNetwork: false });
+	assert.deepEqual(models.getModel(provider.id, luna)?.inputLimits, builtin?.inputLimits);
+
+	// A credential stored before this version keeps Pi's limits.
+	await credentials.modify(provider.id, async () => fakeCredential({ availableModelIds: [luna] }));
+	await models.refresh({ allowNetwork: false });
+	assert.deepEqual(models.getModel(provider.id, luna)?.inputLimits, builtin?.inputLimits);
 });
 
 test("a built-in price counts only when it rounds down to the catalog's credits per batch, before a discount", async (t) => {
