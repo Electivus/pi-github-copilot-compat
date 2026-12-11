@@ -56,12 +56,20 @@ ruleset "Protect version tags" '{
   "conditions": {"ref_name": {"include": ["refs/tags/v*"], "exclude": []}},
   "rules": [{"type": "deletion"}, {"type": "non_fast_forward"}]
 }'
+# The key's secret lives in the environment "release", which only jobs on main can use, so a workflow changed in a
+# pull request cannot read it.
+gh api "repos/$repo/environments/release" --method PUT --input - >/dev/null <<'JSON'
+{"deployment_branch_policy": {"protected_branches": false, "custom_branch_policies": true}}
+JSON
+if [ -z "$(gh api "repos/$repo/environments/release/deployment-branch-policies" --jq '.branch_policies[] | select(.name == "main" and .type == "branch") | .id')" ]; then
+	gh api "repos/$repo/environments/release/deployment-branch-policies" --method POST -f name=main -f type=branch >/dev/null
+fi
 # The key pair is made once; running again keeps the existing key.
 if [ -z "$(gh api "repos/$repo/keys" --jq '.[] | select(.title == "Release workflow") | .id')" ]; then
 	dir="$(mktemp -d)"
 	ssh-keygen -q -t ed25519 -N "" -C "release-workflow" -f "$dir/key"
 	gh api "repos/$repo/keys" --method POST -f title="Release workflow" -f key="$(cat "$dir/key.pub")" -F read_only=false >/dev/null
-	gh secret set RELEASE_DEPLOY_KEY --repo "$repo" <"$dir/key"
+	gh secret set RELEASE_DEPLOY_KEY --repo "$repo" --env release <"$dir/key"
 	rm -rf "$dir"
 fi
 echo "Configured $repo."

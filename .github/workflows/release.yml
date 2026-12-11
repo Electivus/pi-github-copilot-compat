@@ -14,6 +14,8 @@ jobs:
   release:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # The environment allows only main, so the deploy key's secret is out of reach of a workflow run on a branch.
+    environment: release
     steps:
       # The deploy key is the ruleset's only bypass actor (scripts/configure-repository.sh), so this push needs no pull request.
       # A push with GITHUB_TOKEN could not bypass the ruleset and would start no CI run.
