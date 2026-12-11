@@ -308,6 +308,7 @@ The tests use fake credentials and replace `fetch` and `WebSocket`; an unexpecte
 | File | Contents |
 | --- | --- |
 | `index.ts` | The provider, the login with catalog discovery, the model filter, the reasoning-effort mapping and the `fusion` and `fusion-high` virtual models |
+| `identity.ts` | The headers that identify the extension to Copilot, and the per-request headers |
 | `websocket.ts` | A `fetch` that sends a Responses request over a WebSocket and returns the frames as server-sent events |
 | `fusion.ts` | The Copilot Fusion routing: the `/auto` call and each session's routed model and token |
 | `quota.ts` | Reading the allowance from a reply, the footer line, and the hints per HTTP status |
