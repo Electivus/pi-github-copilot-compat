@@ -132,10 +132,17 @@ export default function (pi: ExtensionAPI) {
 	const render = (ctx: ExtensionContext) => {
 		if (!ctx.hasUI) return;
 		const text = formatStatus(quota, spent.get(ctx.sessionManager.getSessionId()) ?? 0);
-		if (text === undefined) return;
+		if (text === undefined) {
+			ctx.ui.setStatus(QUOTA_STATUS_KEY, undefined);
+			return;
+		}
 		const low = quota !== undefined && quota.entitlement !== -1 && quota.percentRemaining <= 10;
 		ctx.ui.setStatus(QUOTA_STATUS_KEY, ctx.ui.theme.fg(low ? "warning" : "dim", text));
 	};
+	// A new, resumed or forked session shows its own cost, or none yet.
+	pi.on("session_start", (_event, ctx) => {
+		if (ctx.model?.provider === id) render(ctx);
+	});
 	pi.on("after_provider_response", ({ headers }, ctx) => {
 		const snapshot = ctx.model?.provider === id ? quotaFromHeaders(headers) : undefined;
 		if (snapshot === undefined) return;

@@ -33,10 +33,11 @@ export function quotaFromHeaders(headers: Readonly<Record<string, string>>): Cop
 	return undefined;
 }
 
-// Copilot sends `copilot_quota_snapshots` on the `response.completed` frame of the WebSocket.
+// Copilot sends `copilot_quota_snapshots` on the `response.completed` frame of the WebSocket. A Chat Completions chunk,
+// which has no `type`, is read the same way in case it carries them.
 export function quotaFromStreamEvent(data: unknown): CopilotQuota | undefined {
 	const event = record(data);
-	if (event?.type !== "response.completed") return undefined;
+	if (!event || (event.type !== undefined && event.type !== "response.completed")) return undefined;
 	const snapshots = record(event.copilot_quota_snapshots);
 	for (const kind of KINDS) {
 		const snapshot = record(snapshots?.[kind]);

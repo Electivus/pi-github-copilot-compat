@@ -66,6 +66,8 @@ test("the allowance comes from Copilot's quota header or the WebSocket's complet
 	assert.equal(quotaFromHeaders({}), undefined);
 	assert.equal(quotaFromStreamEvent({ ...frame, type: "response.output_text.delta" }), undefined);
 	assert.equal(quotaFromStreamEvent({ type: "response.completed" }), undefined);
+	const { type: _type, ...chunk } = frame;
+	assert.equal(formatQuota(quotaFromStreamEvent({ choices: [], ...chunk })!), "Copilot 7% of 1500 premium requests left");
 });
 
 // Pi retries, stops, or compacts from the error text alone, so a hint must not change any of those decisions.
@@ -217,9 +219,33 @@ test("an account without a fixed allowance sees what each session's replies cost
 	reply(businessFrame(1_500_000_000), "a");
 	reply({ choices: [], usage: {}, copilot_usage: { total_nano_aiu: 3_000_000 } }, "b");
 	reply({ type: "response.output_text.delta", delta: "ok" }, "a");
+	// Switching back to a session shows its own total before its next reply.
+	handlers.get("session_start")?.({ type: "session_start", reason: "resume" }, ctx("a"));
 	assert.deepEqual(statuses, [
 		"Copilot premium requests unlimited · 0.02 AIU this session",
 		"Copilot premium requests unlimited · 1.52 AIU this session",
 		"Copilot premium requests unlimited · <0.01 AIU this session",
+		"Copilot premium requests unlimited · 1.52 AIU this session",
 	]);
+});
+
+test("a session without a reported allowance or cost clears the line", () => {
+	const handlers = new Map<string, (event: unknown, ctx: unknown) => void>();
+	const pi = {
+		registerProvider() {},
+		registerVirtualModel() {},
+		on(name: string, handler: (event: unknown, ctx: unknown) => void) {
+			handlers.set(name, handler);
+		},
+	};
+	extension(pi as unknown as ExtensionAPI);
+	const statuses: (string | undefined)[] = [];
+	const ctx = {
+		hasUI: true,
+		model: { provider: "github-copilot-compat" },
+		sessionManager: { getSessionId: () => "new" },
+		ui: { theme: { fg: (_color: string, text: string) => text }, setStatus: (_key: string, text?: string) => statuses.push(text) },
+	};
+	handlers.get("session_start")?.({ type: "session_start", reason: "new" }, ctx);
+	assert.deepEqual(statuses, [undefined]);
 });
