@@ -25,9 +25,10 @@ import {
 import { calculateCost, lazyStream, openAICompletionsApi, openAIResponsesApi } from "@earendil-works/pi-ai/compat";
 import { clampThinkingLevel, createProvider, hasApi } from "@earendil-works/pi-ai/models";
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
-import type { ExtensionAPI, ExtensionVirtualModel } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, ExtensionVirtualModel } from "@earendil-works/pi-coding-agent";
 import { createFusionRouter, FUSION_MODEL_ID, type FusionRouter, type Route } from "./fusion.ts";
 import { withinBodyLimit } from "./images.ts";
+import { type CopilotQuota, formatQuota, quotaFromHeaders, quotaFromStreamEvent, withHint } from "./quota.ts";
 import { copilotResponsesWebSocketFetch } from "./websocket.ts";
 
 type CopilotApi = "openai-completions" | "openai-responses";
@@ -64,6 +65,8 @@ const NO_FUSION_MODEL =
 	"Copilot Fusion needs a Copilot model this provider can reach, and this login allows none. Pick another model.";
 
 const id = "github-copilot-compat";
+// The footer slot that shows the Copilot allowance.
+export const QUOTA_STATUS_KEY = "copilot-quota";
 const name = "GitHub Copilot (Chat Completions / WebSocket)";
 
 type FusionLimits = Pick<Model<Api>, "contextWindow" | "maxTokens">;
@@ -100,6 +103,19 @@ export default function (pi: ExtensionAPI) {
 	pi.on("session_compact", (_event, ctx) => fusion.compacted(ctx.sessionManager.getSessionId()));
 	pi.on("model_select", ({ model }, ctx) => {
 		if (model.provider !== id || model.id !== FUSION_MODEL_ID) fusion.forget(ctx.sessionManager.getSessionId());
+		if (model.provider !== id && ctx.hasUI) ctx.ui.setStatus(QUOTA_STATUS_KEY, undefined);
+	});
+	// Usage extensions for Copilot look for the native provider's ID, so this provider shows its own allowance.
+	const showQuota = (quota: CopilotQuota | undefined, ctx: ExtensionContext) => {
+		if (!quota || !ctx.hasUI) return;
+		const low = quota.entitlement !== -1 && quota.percentRemaining <= 10;
+		ctx.ui.setStatus(QUOTA_STATUS_KEY, ctx.ui.theme.fg(low ? "warning" : "dim", formatQuota(quota)));
+	};
+	pi.on("after_provider_response", ({ headers }, ctx) => {
+		if (ctx.model?.provider === id) showQuota(quotaFromHeaders(headers), ctx);
+	});
+	pi.on("provider_stream_event", ({ provider, data }, ctx) => {
+		if (provider === id) showQuota(quotaFromStreamEvent(data), ctx);
 	});
 }
 
@@ -236,7 +252,9 @@ export function createCopilotCompatProvider(fusion: FusionRouter = createFusionR
 					// The provider map types this entry for any API, but it only ever receives Chat Completions options.
 					const sent: OpenAICompletionsOptions = completionsOptions(model, context, options);
 					sent.reasoningEffort = acceptedLevel(request, sent.reasoningEffort);
-					return withOneHourCacheWrites(request, sent, (counted) => completions.stream(request, context, counted));
+					return withErrorHints(request, sent, (hinted) =>
+						withOneHourCacheWrites(request, hinted, (counted) => completions.stream(request, context, counted)),
+					);
 				},
 				streamSimple: (model, transcript, options) => {
 					const context = withinBodyLimit(transcript);
@@ -245,17 +263,23 @@ export function createCopilotCompatProvider(fusion: FusionRouter = createFusionR
 						...completionsOptions(model, context, options),
 						reasoning: acceptedLevel(request, options?.reasoning),
 					};
-					return withOneHourCacheWrites(request, sent, (counted) => completions.streamSimple(request, context, counted));
+					return withErrorHints(request, sent, (hinted) =>
+						withOneHourCacheWrites(request, hinted, (counted) => completions.streamSimple(request, context, counted)),
+					);
 				},
 			},
 			"openai-responses": {
 				stream: (model, transcript, options) => {
 					const context = withinBodyLimit(transcript);
-					return responses.stream(model, context, webSocketOptions(model, context, options));
+					return withErrorHints(model, webSocketOptions(model, context, options), (hinted) =>
+						responses.stream(model, context, hinted),
+					);
 				},
 				streamSimple: (model, transcript, options) => {
 					const context = withinBodyLimit(transcript);
-					return responses.streamSimple(model, context, webSocketOptions(model, context, options));
+					return withErrorHints(model, webSocketOptions(model, context, options), (hinted) =>
+						responses.streamSimple(model, context, hinted),
+					);
 				},
 			},
 		},
@@ -485,6 +509,33 @@ function withOneHourCacheWrites<T extends StreamOptions>(
 		}
 	}
 	return lazyStream(model, async () => counted(), undefined, options.signal);
+}
+
+// A failed request's message gets a hint for the last HTTP status Copilot answered, such as a 402 when the premium
+// requests are used up. The WebSocket answers no HTTP status after its handshake, so its errors get none.
+function withErrorHints<T extends StreamOptions>(
+	model: Model<Api>,
+	options: T,
+	start: (options: T) => AssistantMessageEventStream,
+): AssistantMessageEventStream {
+	let status: number | undefined;
+	const observe = options.onResponse;
+	const source = start({
+		...options,
+		onResponse: (response, responseModel) => {
+			status = response.status;
+			return observe?.(response, responseModel);
+		},
+	});
+	async function* hinted() {
+		for await (const event of source) {
+			if (event.type === "error" && event.reason === "error" && event.error.errorMessage) {
+				event.error.errorMessage = withHint(event.error.errorMessage, status);
+			}
+			yield event;
+		}
+	}
+	return lazyStream(model, async () => hinted(), undefined, options.signal);
 }
 
 function oneHourCacheWrites(copilotUsage: unknown): number | undefined {

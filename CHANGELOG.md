@@ -1,12 +1,19 @@
 # Changelog
 
+## [0.13.0]
+
+### Added
+
+- Each model's image size limit now comes from Copilot's `/models` catalog for your account, when it lists `capabilities.limits.vision`. Pi resizes a new image until its base64 fits the smaller of Pi's 4.5 MiB and the catalog's `max_prompt_image_size`. The catalog's `max_prompt_images` becomes `inputLimits.images.maxPerMessage`, which Pi 1.9.1 does not act on yet. A credential from 0.12.0 or earlier keeps Pi's limits until its next refresh or login. See [Images](README.md#images).
+- A request whose session passes 4.5 MiB leaves out the oldest images that the model has already seen, until the remaining images fit 2.5 MiB and the request is back under 4.5 MiB, so it stays under Copilot's 5 MiB body limit. Until now Copilot answered such a request with HTTP 413, Pi compacted, and the next request was as large. Each image left out becomes a note, the session keeps it, and images the model has not seen are always sent. The 5 MiB limit comes from VS Code's Copilot Chat source and a third-party measurement, not from a run here.
+- Both checked offline against Pi 1.9.1 with a made-up catalog and made-up sessions, not on a live account.
+
 ## [0.12.0]
 
 ### Added
 
-- Each model's image size limit now comes from Copilot's `/models` catalog for your account, when it lists `capabilities.limits.vision`. Pi resizes a new image until its base64 fits the smaller of Pi's 4.5 MiB and the catalog's `max_prompt_image_size`. The catalog's `max_prompt_images` becomes `inputLimits.images.maxPerMessage`, which Pi 1.9.1 does not act on yet. A credential from 0.11.2 or earlier keeps Pi's limits until its next refresh or login. See [Images](README.md#images).
-- A request whose session passes 4.5 MiB leaves out the oldest images that the model has already seen, until the remaining images fit 2.5 MiB and the request is back under 4.5 MiB, so it stays under Copilot's 5 MiB body limit. Until now Copilot answered such a request with HTTP 413, Pi compacted, and the next request was as large. Each image left out becomes a note, the session keeps it, and images the model has not seen are always sent. The 5 MiB limit comes from VS Code's Copilot Chat source and a third-party measurement, not from a run here.
-- Both checked offline against Pi 1.9.1 with a made-up catalog and made-up sessions, not on a live account.
+- Pi's footer shows the Copilot premium request allowance while a model of this provider is selected, such as `Copilot 58.3% of 300 premium requests left · resets 2027-01-01`. It comes from the `x-quota-snapshot-*` header of a Chat Completions reply and from `copilot_quota_snapshots` on the WebSocket's `response.completed` frame, the formats VS Code's Copilot Chat reads. Usage extensions for Pi filter on the native `github-copilot` provider, so they never showed it for this one. Checked offline against Pi 1.9.1 with made-up values by the tests in `quota.test.ts`; not checked on a live account. See [Allowance and error hints](README.md#allowance-and-error-hints).
+- A Chat Completions error with HTTP 401, 402, 403 or 429 gets a line that says what to do: sign in again, wait for the monthly reset or allow paid premium requests, check the plan and model policy, or wait. The test `a hint never changes whether Pi retries or compacts after the error` checks that Pi's retry and compaction decisions stay the same with the hint. WebSocket errors get no hint.
 
 ## [0.11.2]
 

@@ -159,11 +159,23 @@ So long retention costs more per write and pays off when a session has pauses ov
 
 Converted Claude models also declare these two lifetimes, which makes them eligible for Pi's cache warming under any retention. Pi's `cacheWarming` setting is `"idle"` by default, so warming is on unless you turn it off. Each warm repeats the last request with a one-token output cap; when measured, that request read the whole prompt from the cache, so it is billed at the cache-read price plus one output token.
 
+### Allowance and error hints
+
+Copilot reports the account's premium request allowance with each reply: in an `x-quota-snapshot-*` header on Chat Completions, and in `copilot_quota_snapshots` on the WebSocket's `response.completed` frame. VS Code reads both. Usage extensions for Pi look only at the native `github-copilot` provider, so this extension shows the allowance itself, in Pi's footer, while a model of this provider is selected:
+
+```
+Copilot 58.3% of 300 premium requests left · resets 2027-01-01
+```
+
+The line turns to the warning color at 10% or less, and clears when you select another provider's model. A reply without a valid snapshot leaves the last line as it was. The code reads the header and frame formats that VS Code's Copilot Chat parses; the tests check them with made-up values, and the line has not been checked against a live account.
+
+When a Chat Completions request fails with HTTP 401, 402, 403 or 429, the error message gets one more line that says what to do, such as signing in again or waiting for the monthly reset. Pi decides whether to retry or compact from the error text, so a test checks that the hint changes neither decision for any status. The WebSocket answers no HTTP status after its handshake, so its errors get no hint.
+
 ### Images
 
 Pi resizes an image before it enters the session, until its base64 fits the model's `inputLimits.images.resize.maxBytes`. Each entry starts from Pi's built-in GitHub Copilot model, which in Pi 1.9.1 sets 2000 by 2000 pixels and 4.5 MiB.
 
-When Copilot's catalog for your account lists `capabilities.limits.vision` for a model, read at login and at each refresh as the context sizes are, the extension lowers that limit to `max_prompt_image_size`. The catalog gives that number in bytes and does not say whether it counts the file or its base64, so the extension uses it as the base64 limit, which holds under either reading. A larger number keeps Pi's limit. It also sets `max_prompt_images` as `inputLimits.images.maxPerMessage`. Pi 1.9.1 reads that field into the model but does not act on it yet. A credential from 0.11.2 or earlier keeps Pi's limits until its next refresh or login. The offline tests `a refresh stores the catalog's vision limits for the models it allows` and `Pi resizes images for every variant to the credential's vision limits` in `test.ts` check this against Pi 1.9.1 with a made-up catalog.
+When Copilot's catalog for your account lists `capabilities.limits.vision` for a model, read at login and at each refresh as the context sizes are, the extension lowers that limit to `max_prompt_image_size`. The catalog gives that number in bytes and does not say whether it counts the file or its base64, so the extension uses it as the base64 limit, which holds under either reading. A larger number keeps Pi's limit. It also sets `max_prompt_images` as `inputLimits.images.maxPerMessage`. Pi 1.9.1 reads that field into the model but does not act on it yet. A credential from 0.12.0 or earlier keeps Pi's limits until its next refresh or login. The offline tests `a refresh stores the catalog's vision limits for the models it allows` and `Pi resizes images for every variant to the credential's vision limits` in `test.ts` check this against Pi 1.9.1 with a made-up catalog.
 
 Copilot rejects a request body over 5 MiB with HTTP 413. That limit comes from a comment in VS Code's Copilot Chat ("half the CAPI body-size limit (5 MB)") and from a measurement by [pi-ghcp-image-limits](https://github.com/Marvae/pi-ghcp-extensions/tree/main/packages/image-limits) that this repository has not repeated. Pi sends the whole session with each request, and it reads a 413 as a full context: it compacts, keeps the recent messages with their images, and the next request is as large.
 
@@ -231,8 +243,9 @@ The tests use fake credentials and replace `fetch` and `WebSocket`; an unexpecte
 | `index.ts` | The provider, the login with catalog discovery, the model filter, the reasoning-effort mapping and the `fusion` virtual model |
 | `websocket.ts` | A `fetch` that sends a Responses request over a WebSocket and returns the frames as server-sent events |
 | `fusion.ts` | The Copilot Fusion routing: the `/auto` call and each session's routed model and token |
+| `quota.ts` | Reading the allowance from a reply, the footer line, and the hints per HTTP status |
 | `images.ts` | Which images to leave out of a request to stay under Copilot's body limit |
-| `test.ts`, `websocket.test.ts`, `fusion.test.ts`, `images.test.ts` | Their tests |
+| `test.ts`, `websocket.test.ts`, `fusion.test.ts`, `quota.test.ts`, `images.test.ts` | Their tests |
 
 ## Repository settings
 
