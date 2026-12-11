@@ -1,5 +1,5 @@
 // Run pi -e ./index.ts from this repository, or install the repository as a Pi package.
-// Use /login github-copilot-compat. This reuses native Copilot login, including its model-policy setup.
+// Use /login github-copilot-compat. The login (auth.ts) is the same device flow and token mint as Pi's github-copilot.
 // Models with -ws in their ID use Responses over WebSocket only. Sign in again to refresh an older catalog.
 // The picker is gated; direct model lookups and local models.json overrides are not a security boundary.
 
@@ -28,6 +28,7 @@ import { calculateCost, lazyStream, openAICompletionsApi, openAIResponsesApi } f
 import { clampThinkingLevel, createProvider, hasApi } from "@earendil-works/pi-ai/models";
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
 import type { ExtensionAPI, ExtensionContext, ExtensionVirtualModel } from "@earendil-works/pi-coding-agent";
+import { copilotOAuth } from "./auth.ts";
 import { createFusionRouter, FUSION_EFFORTS, type FusionEffort, type FusionRouter, type Route } from "./fusion.ts";
 import { COPILOT_HEADERS, dynamicHeaders, hasImages } from "./identity.ts";
 import { withinBodyLimit } from "./images.ts";
@@ -178,10 +179,11 @@ export function createCopilotCompatProvider(
 	fusion: Pick<FusionRouter, "liveRoute"> = createFusionRouter(),
 ): CopilotCompatProvider {
 	const copilot = builtinProviders().find((provider) => provider.id === "github-copilot");
-	const oauth = copilot?.auth.oauth;
-	if (!copilot || !oauth) throw new Error("Built-in GitHub Copilot OAuth is unavailable");
+	if (!copilot) throw new Error("Built-in GitHub Copilot catalog is unavailable");
 
 	const catalog = copilot.getModels();
+	const known = new Set(catalog.map((model) => model.id));
+	const oauth = copilotOAuth(name, (modelId) => known.has(modelId));
 	const builtinCosts = new Map(catalog.map((model) => [model.id, model.cost]));
 	const completions = openAICompletionsApi();
 	const responses = openAIResponsesApi();
