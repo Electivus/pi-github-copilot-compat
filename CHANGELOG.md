@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.12.0]
+
+### Added
+
+- Pi's footer shows the Copilot premium request allowance while a model of this provider is selected, such as `Copilot 58.3% of 300 premium requests left · resets 2027-01-01`. It comes from the `x-quota-snapshot-*` header of a Chat Completions reply and from `copilot_quota_snapshots` on the WebSocket's `response.completed` frame, the formats VS Code's Copilot Chat reads. Usage extensions for Pi filter on the native `github-copilot` provider, so they never showed it for this one. Checked offline against Pi 1.9.1 with made-up values by the tests in `quota.test.ts`; not checked on a live account. See [Allowance and error hints](README.md#allowance-and-error-hints).
+- A Chat Completions error with HTTP 401, 402, 403 or 429 gets a line that says what to do: sign in again, wait for the monthly reset or allow paid premium requests, check the plan and model policy, or wait. The test `a hint never changes whether Pi retries or compacts after the error` checks that Pi's retry and compaction decisions stay the same with the hint. WebSocket errors get no hint.
+
 ## [0.11.0]
 
 ### Changed
