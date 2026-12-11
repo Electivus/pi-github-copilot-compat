@@ -25,7 +25,7 @@
 		]
 	},
 	"scripts": {
-		"check": "node scripts/check-lockfile.ts && tsc -p .",
+		"check": "node scripts/check-lockfile.ts && node scripts/check-changelog.ts && tsc -p .",
 		"test": "node --test test.ts websocket.test.ts fusion.test.ts quota.test.ts images.test.ts"
 	},
 	"peerDependencies": {
