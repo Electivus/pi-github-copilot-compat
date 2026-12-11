@@ -4,9 +4,23 @@
 
 ### Added
 
-- Each model's image size limit now comes from Copilot's `/models` catalog for your account, when it lists `capabilities.limits.vision`. Pi resizes a new image until its base64 fits the smaller of Pi's 4.5 MiB and the catalog's `max_prompt_image_size`. The catalog's `max_prompt_images` becomes `inputLimits.images.maxPerMessage`, which Pi 1.9.1 does not act on yet. A credential from 0.11.0 or earlier keeps Pi's limits until its next refresh or login. See [Images](README.md#images).
+- Each model's image size limit now comes from Copilot's `/models` catalog for your account, when it lists `capabilities.limits.vision`. Pi resizes a new image until its base64 fits the smaller of Pi's 4.5 MiB and the catalog's `max_prompt_image_size`. The catalog's `max_prompt_images` becomes `inputLimits.images.maxPerMessage`, which Pi 1.9.1 does not act on yet. A credential from 0.11.2 or earlier keeps Pi's limits until its next refresh or login. See [Images](README.md#images).
 - A request whose session passes 4.5 MiB leaves out the oldest images that the model has already seen, until the remaining images fit 2.5 MiB and the request is back under 4.5 MiB, so it stays under Copilot's 5 MiB body limit. Until now Copilot answered such a request with HTTP 413, Pi compacted, and the next request was as large. Each image left out becomes a note, the session keeps it, and images the model has not seen are always sent. The 5 MiB limit comes from VS Code's Copilot Chat source and a third-party measurement, not from a run here.
 - Both checked offline against Pi 1.9.1 with a made-up catalog and made-up sessions, not on a live account.
+
+## [0.11.2]
+
+### Fixed
+
+- A `fusion` session now routes again five minutes before its session token expires, as VS Code does, so a long request that starts near the end of the 24 hours does not outlive the token. Until now it routed again only once the token had expired. A request that does not route, such as a compaction summary, keeps the old token until it expires. Shown by the test `a session routes again five minutes before its token expires, and the old token stays live until it expires`. See [Copilot Fusion](README.md#copilot-fusion).
+- The routing request sends `has_image` when any user message or tool result in the request has an image. Until now it looked only at the last user message. A session routed without an image routes again with `has_image` when a later request brings one, unless the model `/auto` returned says it reads images; if that routing request fails, the session keeps its model. Shown by the tests that start with `a turn that brings an image` and by `when the routing call for an image fails, the session keeps its route`.
+- When the credential's catalog does not allow the routed model, the extension now reads the endpoints of the model `/auto` returns and runs the session on the matching `-ws` or Chat Completions entry, as VS Code falls back to that model. Shown by the tests that start with `a pick the login's catalog does not list`, with made-up `/auto` answers. All three were checked offline against Pi 1.9.1, not on a live account, and whether `/auto` returns `supported_endpoints` and `capabilities` for every pick was not measured.
+
+## [0.11.1]
+
+### Fixed
+
+- A token refresh no longer empties the model picker when Copilot's `/models` catalog times out, fails on the network, answers HTTP 429 or 5xx, or sends a body that is not a catalog. The credential keeps the lists and limits it had until the next refresh, and the picker still offers only models that the refresh's own model list allows. Until now any such failure dropped every model until the next refresh. HTTP 401 or 403 still drops them. After HTTP 429 the extension retries once when `Retry-After` asks for at most 5 seconds. Checked offline against Pi 1.9.1 by the tests `a refresh keeps the lists when the catalog fails for a reason other than access` and `a refresh retries the catalog once after HTTP 429`, not on a live account. See [How it works](README.md#how-it-works).
 
 ## [0.11.0]
 
