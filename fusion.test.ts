@@ -28,6 +28,7 @@ import {
 	SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 import extension, { createCopilotCompatProvider } from "./index.ts";
+import { closeCopilotWebSocketSessions } from "./websocket.ts";
 
 const catalogHost = "api.business.githubcopilot.test";
 const token = `tid=fake;proxy-ep=${catalogHost.replace("api.", "proxy.")};`;
@@ -120,24 +121,23 @@ async function harness(t: TestContext, { credential = fakeCredential() } = {}) {
 		return Promise.race([answer(), aborted]);
 	});
 
+	// One entry per request, with the handshake headers of the socket that carried it. A session reuses its socket.
 	const sockets: { headers: Headers; frames: Frame[] }[] = [];
 	let replies = 0;
 	class FixtureSocket extends EventTarget {
-		private readonly frames: Frame[] = [];
 		private readonly headers: Headers;
 
 		constructor(url: string | URL, options: { headers: HeadersInit }) {
 			super();
 			assert.equal(String(url), `wss://${catalogHost}/responses`);
 			this.headers = new Headers(options.headers);
-			sockets.push({ headers: this.headers, frames: this.frames });
 			queueMicrotask(() => this.dispatchEvent(new Event("open")));
 		}
 
 		send(frame: string) {
 			const parsed: Frame = JSON.parse(frame);
-			if (this.frames.length === 0) requests.push({ model: parsed.model, headers: this.headers });
-			this.frames.push(parsed);
+			requests.push({ model: parsed.model, headers: this.headers });
+			sockets.push({ headers: this.headers, frames: [parsed] });
 			const n = ++replies;
 			const reasoning = { type: "reasoning", id: `rs_${n}`, summary: [], encrypted_content: `fake-encrypted-${n}` };
 			const answer = {
@@ -162,7 +162,10 @@ async function harness(t: TestContext, { credential = fakeCredential() } = {}) {
 	}
 	const nativeSocket = globalThis.WebSocket;
 	Object.defineProperty(globalThis, "WebSocket", { value: FixtureSocket });
-	t.after(() => Object.defineProperty(globalThis, "WebSocket", { value: nativeSocket }));
+	t.after(() => {
+		closeCopilotWebSocketSessions();
+		Object.defineProperty(globalThis, "WebSocket", { value: nativeSocket });
+	});
 
 	const contextOf = (sessionId: string) =>
 		({

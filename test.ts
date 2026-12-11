@@ -5,11 +5,13 @@ import {
 	createModels,
 	InMemoryCredentialStore,
 	ModelsError,
+	type Message,
 	type OAuthCredential,
 } from "@earendil-works/pi-ai";
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
 import { resolveCliModel } from "@earendil-works/pi-coding-agent";
 import { createCopilotCompatProvider } from "./index.ts";
+import { closeCopilotWebSocketSessions } from "./websocket.ts";
 
 const claude = "claude-sonnet-4.6";
 const gemini = "gemini-4-hydrogen";
@@ -668,7 +670,10 @@ test("a WebSocket model sends its wire ID, streams tools, and never uses HTTP", 
 	// Substitute only the socket boundary. Both the Pi Responses adapter and provider dispatch run normally.
 	const nativeSocket = globalThis.WebSocket;
 	Object.defineProperty(globalThis, "WebSocket", { value: FixtureSocket });
-	t.after(() => Object.defineProperty(globalThis, "WebSocket", { value: nativeSocket }));
+	t.after(() => {
+		closeCopilotWebSocketSessions();
+		Object.defineProperty(globalThis, "WebSocket", { value: nativeSocket });
+	});
 	const fetch = t.mock.fn<typeof globalThis.fetch>(() => Promise.reject(new Error("Unexpected HTTPS request")));
 	const context: Context = {
 		messages: [{ role: "user", content: "Use the tool", timestamp: 0 }],
@@ -740,7 +745,10 @@ test("a WebSocket model sends a thinking level change as configuration_update it
 	}
 	const nativeSocket = globalThis.WebSocket;
 	Object.defineProperty(globalThis, "WebSocket", { value: FixtureSocket });
-	t.after(() => Object.defineProperty(globalThis, "WebSocket", { value: nativeSocket }));
+	t.after(() => {
+		closeCopilotWebSocketSessions();
+		Object.defineProperty(globalThis, "WebSocket", { value: nativeSocket });
+	});
 	const fetch: typeof globalThis.fetch = () => Promise.reject(new Error("Unexpected HTTPS request"));
 	const signal = AbortSignal.timeout(5_000);
 	const context: Context = { messages: [{ role: "user", content: "Hello", timestamp: 0 }] };
@@ -756,6 +764,103 @@ test("a WebSocket model sends a thinking level change as configuration_update it
 	// Copilot drops the prompt cache when reasoning.effort changes, so both frames carry the same one.
 	assert.ok(frames[0].reasoning?.effort);
 	assert.equal(frames[1].reasoning?.effort, frames[0].reasoning?.effort);
+});
+
+test("a session's next request on a WebSocket model sends only the new items on the same socket", async (t) => {
+	const { provider, credentials, models } = setup();
+	await credentials.modify(provider.id, async () =>
+		fakeCredential({
+			availableModelIds: [websocketOnly],
+			chatCompletionsModelIds: [],
+			webSocketModelIds: [websocketOnly],
+		}),
+	);
+	const [model] = await models.getAvailable(provider.id);
+
+	type Frame = { previous_response_id?: string; input: { type?: string; role?: string }[] };
+	const frames: Frame[] = [];
+	let connected = 0;
+	let replies = 0;
+	class FixtureSocket extends EventTarget {
+		readonly readyState = 1;
+
+		constructor() {
+			super();
+			connected++;
+			queueMicrotask(() => this.dispatchEvent(new Event("open")));
+		}
+
+		send(frame: string) {
+			frames.push(JSON.parse(frame));
+			const n = ++replies;
+			const reasoning = { type: "reasoning", id: `rs_${n}`, summary: [], encrypted_content: `fake-encrypted-${n}` };
+			// Pi shortens a message ID over 64 characters when it sends the message back.
+			const message = {
+				type: "message",
+				id: `msg_${"x".repeat(80)}_${n}`,
+				role: "assistant",
+				status: "completed",
+				content: [{ type: "output_text", text: `reply ${n}`, annotations: [] }],
+			};
+			const call = { type: "function_call", id: `fc_${n}`, call_id: `call_${n}`, name: "look_up", arguments: '{"name": "x"}' };
+			const output = [reasoning, message, call];
+			queueMicrotask(() => {
+				for (const event of [
+					...output.map((item, index) => ({ type: "response.output_item.done", output_index: index, item })),
+					{ type: "response.completed", response: { id: `resp_${n}`, status: "completed", output } },
+				]) {
+					this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(event) }));
+				}
+			});
+		}
+
+		close() {}
+	}
+	const nativeSocket = globalThis.WebSocket;
+	Object.defineProperty(globalThis, "WebSocket", { value: FixtureSocket });
+	t.after(() => {
+		closeCopilotWebSocketSessions();
+		Object.defineProperty(globalThis, "WebSocket", { value: nativeSocket });
+	});
+	const fetch: typeof globalThis.fetch = () => Promise.reject(new Error("Unexpected HTTPS request"));
+	const options = { fetch, signal: AbortSignal.timeout(5_000), reasoning: "high" as const, sessionId: "session-delta" };
+	const context: Context = {
+		messages: [{ role: "user", content: "Use the tool", timestamp: 0 }],
+		tools: [
+			{
+				name: "look_up",
+				description: "Use the fixture name",
+				parameters: { type: "object", properties: { name: { type: "string" } }, required: ["name"] },
+			},
+		],
+	};
+	const answer = (n: number): Message => ({
+		role: "toolResult",
+		toolCallId: `call_${n}|fc_${n}`,
+		toolName: "look_up",
+		content: [{ type: "text", text: "found" }],
+		isError: false,
+		timestamp: n,
+	});
+
+	const first = await models.completeSimple(model, context, options);
+	assert.equal(first.stopReason, "toolUse", first.errorMessage ?? "unexpected stop reason");
+	context.messages.push(first, answer(1));
+	const second = await models.completeSimple(model, context, options);
+	assert.equal(second.stopReason, "toolUse", second.errorMessage ?? "unexpected stop reason");
+	// A transcript that no longer starts with what Copilot holds goes out whole.
+	context.messages = [{ role: "user", content: "Use the tool again", timestamp: 0 }, ...context.messages.slice(1), second, answer(2)];
+	await models.completeSimple(model, context, options);
+
+	assert.equal(connected, 1);
+	assert.equal(frames[0].previous_response_id, undefined);
+	assert.equal(frames[1].previous_response_id, "resp_1");
+	assert.deepEqual(
+		frames[1].input.map(({ type }) => type),
+		["function_call_output", "configuration_update"],
+	);
+	assert.equal(frames[2].previous_response_id, undefined);
+	assert.ok(frames[2].input.length > frames[1].input.length + frames[0].input.length);
 });
 
 const opus = "claude-opus-5.5";

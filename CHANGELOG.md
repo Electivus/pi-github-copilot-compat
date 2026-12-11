@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.12.0]
+
+### Changed
+
+- A `-ws` model keeps its WebSocket open between the requests of a Pi session, and a request that continues the previous one sends only its new items with `previous_response_id`, as Pi's Codex WebSocket does. A request that changes the earlier transcript or its settings sends its whole input, and a continued request that Copilot refuses before any output goes out again whole on a new socket. See [Connection reuse on WebSocket models](README.md#connection-reuse-on-websocket-models). Checked offline against Pi 1.9.1 with a made-up socket; not yet checked on a live account.
+
 ## [0.11.0]
 
 ### Changed

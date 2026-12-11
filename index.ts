@@ -4,6 +4,7 @@
 // The picker is gated; direct model lookups and local models.json overrides are not a security boundary.
 
 import {
+	registerSessionResourceCleanup,
 	type Api,
 	type AssistantMessageEventStream,
 	type Credential,
@@ -26,7 +27,7 @@ import { clampThinkingLevel, createProvider, hasApi } from "@earendil-works/pi-a
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
 import type { ExtensionAPI, ExtensionVirtualModel } from "@earendil-works/pi-coding-agent";
 import { createFusionRouter, FUSION_MODEL_ID, type FusionRouter } from "./fusion.ts";
-import { copilotResponsesWebSocketFetch } from "./websocket.ts";
+import { closeCopilotWebSocketSessions, copilotResponsesWebSocketFetch } from "./websocket.ts";
 
 type CopilotApi = "openai-completions" | "openai-responses";
 
@@ -86,6 +87,8 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 	pi.registerVirtualModel(fusionModel(provider, fusion, limits));
+	// A `-ws` model keeps its socket between requests of a session. Pi closes it when the session ends.
+	registerSessionResourceCleanup(closeCopilotWebSocketSessions);
 	pi.on("session_compact", (_event, ctx) => fusion.compacted(ctx.sessionManager.getSessionId()));
 	pi.on("model_select", ({ model }, ctx) => {
 		if (model.provider !== id || model.id !== FUSION_MODEL_ID) fusion.forget(ctx.sessionManager.getSessionId());
@@ -154,7 +157,12 @@ export function createCopilotCompatProvider(fusion: FusionRouter = createFusionR
 		const fusionHeaders: ProviderHeaders = token === undefined ? {} : { "Copilot-Session-Token": token };
 		return {
 			...withCopilotHeaders(context, { ...options, headers: { ...options?.headers, ...fusionHeaders } }),
-			fetch: copilotResponsesWebSocketFetch(model.baseUrl, wireId, options?.websocketConnectTimeoutMs),
+			fetch: copilotResponsesWebSocketFetch(
+				model.baseUrl,
+				wireId,
+				options?.websocketConnectTimeoutMs,
+				options?.sessionId,
+			),
 			maxRetries: 0,
 		};
 	};

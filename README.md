@@ -86,6 +86,17 @@ Measured over the WebSocket on `gpt-6-luna-ws` in December 2026, one run each:
 | Output tokens for the same prompt at `xhigh` | 35,599 | 36,686 |
 | Cache read after a change from `high` to `low`, on a 43,000-token prompt | 42,919 tokens | 0 tokens |
 
+### Connection reuse on WebSocket models
+
+Within a Pi session, a `-ws` model keeps its WebSocket open between requests, as Pi's own Codex WebSocket does. The code in `websocket.ts` shows these rules:
+
+- A request that continues the previous one sends only the items added since, with the previous response's ID as `previous_response_id`, on the same socket. It continues the previous request when its input starts with that request's input followed by the previous response's output as Pi sends it back, and nothing else in the request changed besides `max_output_tokens` and the initiator. Any other request sends its whole input.
+- If Copilot answers a continued request with an error before any output, the extension sends the whole input again on a new socket, and that session sends whole inputs from then on.
+- A new socket opens when the handshake headers change, such as after a token refresh or for a Fusion session token, after a failed or aborted request, and for a request sent while another one of the session is still streaming. That one closes when it ends.
+- An idle socket closes after 5 minutes, a socket older than 45 minutes takes no new request, and Pi closes a session's socket when the session ends.
+
+A request without a session ID opens a socket and closes it after the response, as before. Offline tests with a made-up socket (`websocket.test.ts`, and `a session's next request on a WebSocket model sends only the new items on the same socket` in `test.ts`, against Pi 1.9.1) check these rules. Whether Copilot accepts a continued request with `store: false`, and how it counts the initiator of a request on a reused socket, was not yet checked on a live account.
+
 ### Context size
 
 Every model defaults to the context size that Copilot's own catalog recommends for it, such as 200,000 tokens on Claude Opus 5.5 and 100,000 on Claude Haiku 5.5. The extension reads it from the first price tier's prompt limit in the catalog, at login and at each refresh.
