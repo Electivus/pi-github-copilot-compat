@@ -45,6 +45,9 @@ type CatalogLimits = Pick<CatalogRoutes, "contextWindows" | "maxOutputTokens" | 
 // Per Copilot model ID: the full prompt budget, and the size Copilot recommends when that is smaller.
 type ContextWindows = Record<string, { full: number; recommended?: number }>;
 
+// Pi's `rank` is one scale across providers. 1 puts an entry below similar matches that leave it unset.
+const LONG_CONTEXT_RANK = 1;
+
 const EFFORT_LEVELS = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
 
 const NO_FUSION_MODEL =
@@ -338,8 +341,14 @@ function sizedByWindow<M extends Model<Api>>(model: M, window: ContextWindows[st
 	if (window.recommended === undefined) return [{ ...model, ...size(window.full) }];
 	return [
 		{ ...model, ...size(window.recommended) },
-		{ ...model, ...size(window.full), id: `${model.id}-long`, name: `${model.name} (long context)` },
+		{ ...model, ...size(window.full), ...longContext(model) },
 	];
+}
+
+// The smaller size is the default, so a fuzzy `--model` or a `/model` search ranks the `-long` entry below it.
+// Without a rank, Pi's fuzzy `--model opus-5.5` picks `claude-opus-5.5-long`, the ID that sorts last.
+function longContext(model: Model<Api>) {
+	return { id: `${model.id}-long`, name: `${model.name} (long context)`, rank: LONG_CONTEXT_RANK };
 }
 
 function chatCompletionsModel(model: Model<Api>): Model<"openai-completions"> {
@@ -385,7 +394,7 @@ function contextSizes<M extends Model<Api>>(model: M): M[] {
 	if (limit >= model.contextWindow) return [model];
 	return [
 		{ ...model, contextWindow: limit, maxTokens: Math.min(model.maxTokens, limit) },
-		{ ...model, id: `${model.id}-long`, name: `${model.name} (long context)` },
+		{ ...model, ...longContext(model) },
 	];
 }
 
