@@ -8,10 +8,11 @@ import {
 	type OAuthCredential,
 } from "@earendil-works/pi-ai";
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
+import { resolveCliModel } from "@earendil-works/pi-coding-agent";
 import { createCopilotCompatProvider } from "./index.ts";
 
 const claude = "claude-sonnet-4.6";
-const gemini = "gemini-3.8-flash";
+const gemini = "gemini-4-hydrogen";
 const responsesOnly = "gpt-5.3-codex";
 const websocketOnly = "gpt-6-astra";
 const websocketAlias = `${websocketOnly}-ws`;
@@ -264,6 +265,31 @@ test("a model that Copilot lists for /responses has no Chat Completions entry", 
 		(await models.getAvailable(provider.id)).map(({ id }) => id).sort(),
 		[gemini, websocketAlias, `${websocketAlias}-long`],
 	);
+});
+
+test("a fuzzy model pattern picks a model's default size over its -long entry", async (t) => {
+	const { provider, credentials, models } = setup();
+	t.mock.method(globalThis, "fetch", async (input: FetchInput, init?: RequestInit) => {
+		const request = new Request(input, init);
+		if (request.url === "https://api.github.com/copilot_internal/v2/token") return tokenResponse(token);
+		if (request.redirect !== "error") return catalogResponse(modelEntry(websocketOnly));
+		return catalogResponse(modelEntry(websocketOnly, [modelPath, "/responses", "ws:/responses"]));
+	});
+	await credentials.modify(provider.id, async () => fakeCredential({ expires: 0 }));
+	await models.getAuth(provider.id);
+	const available = await models.getAvailable(provider.id);
+	assert.deepEqual(available.map(({ id, rank }) => [id, rank ?? 0]).sort(), [
+		[websocketAlias, 0],
+		[`${websocketAlias}-long`, 1],
+	]);
+	// Pi picks the ID that sorts last among equal ranks, which is the -long entry.
+	// resolveCliModel reads only these two methods of the runtime.
+	const runtime = { getModels: () => available, hasConfiguredAuth: () => true };
+	const modelRuntime = runtime as unknown as Parameters<typeof resolveCliModel>[0]["modelRuntime"];
+	for (const cliModel of [websocketOnly, `${provider.id}/${websocketOnly}`]) {
+		const resolved = resolveCliModel({ cliModel, modelRuntime });
+		assert.equal(resolved.model?.id, websocketAlias, cliModel);
+	}
 });
 
 test("sends Claude to Chat Completions with Copilot headers and does not fall back after 403", async () => {

@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.11.0]
+
+### Changed
+
+- Built and tested against Pi 1.9.1 (`@earendil-works/pi-ai` and `@earendil-works/pi-coding-agent`), up from 1.8.0.
+- Each `-long` entry now has rank 1, a model field Pi added in 1.9.0. A fuzzy `--model` pattern that matches a model's plain and `-long` entries, such as `--model github-copilot-compat/opus-5.5`, now picks the plain entry with the recommended context size, and `/model` search lists the `-long` entry below it. Until now Pi picked the `-long` entry, whose ID sorts last. An exact ID still selects either entry. Older Pi versions ignore the rank. Checked offline against Pi 1.9.1 by the test `a fuzzy model pattern picks a model's default size over its -long entry`. See [Context size](README.md#context-size).
+- The picker no longer offers `claude-fable-5`, `gemini-3.8-flash`, `gemini-4-argon`, `kimi-k3` and `grok-4.6`. The extension offers only models in Pi's built-in GitHub Copilot catalog, and Pi 1.9.0 dropped these five from it. Pi's changelog does not say why. Shown by listing that catalog under Pi 1.8.0, 1.9.0 and 1.9.1; not checked on a live account.
+
 ## [0.10.2]
 
 ### Fixed
