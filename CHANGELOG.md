@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.11.1]
+
+### Fixed
+
+- A token refresh no longer empties the model picker when Copilot's `/models` catalog times out, fails on the network, answers HTTP 429 or 5xx, or sends a body that is not a catalog. The credential keeps the lists and limits it had until the next refresh, and the picker still offers only models that the refresh's own model list allows. Until now any such failure dropped every model until the next refresh. HTTP 401 or 403 still drops them. After HTTP 429 the extension retries once when `Retry-After` asks for at most 5 seconds. Checked offline against Pi 1.9.1 by the tests `a refresh keeps the lists when the catalog fails for a reason other than access` and `a refresh retries the catalog once after HTTP 429`, not on a live account. See [How it works](README.md#how-it-works).
+
 ## [0.11.0]
 
 ### Changed
