@@ -40,8 +40,11 @@ export type CopilotCredential = OAuthCredential & {
 	availableModelIds: string[];
 };
 
-// `knows` limits the models whose policy a sign-in turns on to those this provider has an entry for.
-export function copilotOAuth(name: string, knows: (modelId: string) => boolean): OAuthAuth {
+// `knows` limits the models whose policy a sign-in turns on to those this provider can serve. It gets the model's
+// entry in /models.
+export type KnowsModel = (item: Record<string, unknown>) => boolean;
+
+export function copilotOAuth(name: string, knows: KnowsModel): OAuthAuth {
 	return {
 		name,
 		isSubscription: true,
@@ -54,7 +57,7 @@ export function copilotOAuth(name: string, knows: (modelId: string) => boolean):
 	};
 }
 
-async function login(interaction: ProviderAuthInteraction, knows: (modelId: string) => boolean) {
+async function login(interaction: ProviderAuthInteraction, knows: KnowsModel) {
 	const { signal } = interaction;
 	const input = await interaction.prompt({
 		type: "text",
@@ -88,7 +91,7 @@ async function renew(
 	githubToken: string,
 	enterprise: string | undefined,
 	signal: AbortSignal,
-	knows: (modelId: string) => boolean,
+	knows: KnowsModel,
 ): Promise<CopilotCredential> {
 	const credential = await mint(githubToken, enterprise, signal);
 	const { availableModelIds } = await accountModels(credential.access, enterprise, signal, NO_RETRIES, knows);
@@ -190,7 +193,7 @@ async function accountModels(
 	enterprise: string | undefined,
 	signal: AbortSignal,
 	retry: RetryPolicy,
-	knows: (modelId: string) => boolean,
+	knows: KnowsModel,
 ): Promise<AccountModels> {
 	const baseUrl = copilotBaseUrl(copilotToken, enterprise);
 	const response = await fetchWithRetry(
@@ -215,7 +218,7 @@ async function accountModels(
 export function readAccountModels(
 	payload: unknown,
 	allowPolicyFallback: boolean,
-	knows: (modelId: string) => boolean,
+	knows: KnowsModel,
 ): AccountModels {
 	const data = asRecord(payload)?.data;
 	if (!Array.isArray(data)) throw new Error("Invalid Copilot models response");
@@ -223,7 +226,7 @@ export function readAccountModels(
 		const item = asRecord(raw);
 		if (!item || typeof item.id !== "string") return [];
 		if (asRecord(asRecord(item.capabilities)?.supports)?.tool_calls === false) return [];
-		return [{ id: item.id, picker: item.model_picker_enabled === true, policy: asRecord(item.policy)?.state }];
+		return [{ id: item.id, item, picker: item.model_picker_enabled === true, policy: asRecord(item.policy)?.state }];
 	});
 	const picker = models.filter((model) => model.picker && model.policy !== "disabled").map((model) => model.id);
 	const fallback = allowPolicyFallback && picker.length === 0;
@@ -231,7 +234,7 @@ export function readAccountModels(
 		? models.filter((model) => model.policy === "enabled").map((model) => model.id)
 		: picker;
 	const policyModelIds = models
-		.filter((model) => model.policy === "unconfigured" && knows(model.id) && (model.picker || fallback))
+		.filter((model) => model.policy === "unconfigured" && knows(model.item) && (model.picker || fallback))
 		.map((model) => model.id);
 	return { availableModelIds, policyModelIds };
 }
