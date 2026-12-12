@@ -136,7 +136,7 @@ export function copilotResponsesWebSocketFetch(
 
 		const items = Array.isArray(body.input) ? body.input.map((item: unknown) => JSON.stringify(item)) : undefined;
 		const settings = settingsOf(body);
-		const signature = signatureOf(socketUrl, headers);
+		const signature = signatureOf(socketUrl, wireModelId, headers);
 		const remember = (entry: PooledSocket) => (result: ExchangeResult) => {
 			entry.continuation =
 				result.kind === "completed" && items !== undefined
@@ -208,9 +208,9 @@ function settingsOf(body: Record<string, unknown>): string {
 	return JSON.stringify(settings);
 }
 
-function signatureOf(url: string, headers: Headers): string {
+function signatureOf(url: string, wireModelId: string, headers: Headers): string {
 	const kept = [...headers].filter(([name]) => !PER_REQUEST_HEADERS.has(name));
-	return JSON.stringify([url, kept.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))]);
+	return JSON.stringify([url, wireModelId, kept.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))]);
 }
 
 // Pi replays a response's reasoning as the item it received, a message as its text under an ID it may shorten, and
