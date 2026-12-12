@@ -84,13 +84,15 @@ Copilot can send a `reasoning_opaque` value with a reply. Later requests send th
 
 ### Automatic reasoning effort
 
-Automatic effort is **off by default**. Select a model from `github-copilot-compat` and run `/copilot-effort auto` while Pi is idle. Use `/copilot-effort status` to check it and `/copilot-effort off` to stop. You can also opt in when starting Pi.
+Automatic effort is **off by default**. Select a model from `github-copilot-compat` and run `/copilot-effort auto` while Pi is idle. This enables automatic effort for the selected model in this session. You can also enable it for the initial model when starting Pi.
 
 ```bash
 pi --model github-copilot-compat/gpt-6-luna-ws --copilot-auto-effort
 ```
 
-The setting lasts for the current model in the current session. Changing the model or the thinking level turns it off. An explicit `--thinking` or `--model …:level` takes precedence over the startup flag. A per-model level saved in `/thinking` or specified in the model scope also takes precedence. The extension leaves your configured defaults alone. On a direct model it restores the session level when the agent settles. Each assistant message records the level Pi used.
+Run `/copilot-effort auto --global` once to use automatic effort across sessions. The extension creates an empty `copilot-auto-effort` file in your Pi agent directory. Pi applies this preference when you start, resume, fork, or reload a session and when you switch to another eligible model, including `fusion` and `fusion-high`. Use `/copilot-effort status` to check both the current model and the global default.
+
+Changing the thinking level manually or running `/copilot-effort off` pauses automatic effort for the current session. Run `/copilot-effort auto` to turn it back on or `/copilot-effort off --global` to clear the saved default. An explicit `--thinking` or `--model …:level` takes precedence at startup and on reload. A per-model level saved in `/thinking` or specified in the model scope also takes precedence. On a direct model the extension restores the session level when the agent settles. Each assistant message records the level Pi used.
 
 Pi extensions such as pstack can check whether a child can inherit automatic effort. Emit `github-copilot-compat:query-auto-effort` on `pi.events` with `{ sessionId, modelId, reply }`. Use the parent session ID and the child's model ID without the provider prefix. The extension calls `reply(true)` synchronously only when the parent has opted in and the child model is eligible. The query sends no prompt. When there is no explicit effort, the launcher can then pass `--copilot-auto-effort` without `--thinking` so the child classifies its own task. Treat a missing reply as disabled.
 
