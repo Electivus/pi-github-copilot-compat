@@ -20,7 +20,6 @@ import {
 	type ThinkingLevelMap,
 	type TranscriptContext,
 	type Usage,
-	type UserMessage,
 } from "@earendil-works/pi-ai";
 import { calculateCost, lazyStream, openAICompletionsApi, openAIResponsesApi } from "@earendil-works/pi-ai/compat";
 import { clampThinkingLevel, createProvider, getSupportedThinkingLevels, hasApi } from "@earendil-works/pi-ai/models";
@@ -31,6 +30,7 @@ import { DECISION_MODEL, registerAutoEffort, type AutoEffort } from "./effort.ts
 import { createFusionRouter, FUSION_EFFORTS, type FusionEffort, type FusionRouter, type Route } from "./fusion.ts";
 import { COPILOT_HEADERS, dynamicHeaders, hasImages } from "./identity.ts";
 import { withinBodyLimit } from "./images.ts";
+import { requestText } from "./prompt.ts";
 import {
 	type CopilotQuota,
 	formatStatus,
@@ -530,7 +530,7 @@ function fusionModel(
 				sessionId,
 				origin: auth.baseUrl ?? sample.baseUrl,
 				headers: { ...auth.headers, Authorization: `Bearer ${auth.apiKey}` },
-				prompt: lastUser ? textOf(lastUser) : "",
+				prompt: lastUser ? requestText(lastUser) : "",
 				// Every image in the context goes with the request, as the Copilot-Vision-Request header counts them.
 				hasImage: hasImages(request.messages),
 				reachable: (route) => provider.fusionModel(route) !== undefined,
@@ -801,11 +801,6 @@ function countCacheWrites(model: Model<Api>, usage: Usage, writes: CacheWrites):
 	usage.cacheWrite += unnamed;
 	if (writes.oneHour !== undefined) usage.cacheWrite1h = writes.oneHour;
 	calculateCost(model, usage);
-}
-
-function textOf(message: UserMessage): string {
-	if (typeof message.content === "string") return message.content;
-	return message.content.flatMap((item) => (item.type === "text" ? [item.text] : [])).join("\n");
 }
 
 function withCopilotHeaders<T extends StreamOptions>(context: TranscriptContext, options?: T) {

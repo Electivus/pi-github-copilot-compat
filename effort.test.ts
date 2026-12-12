@@ -119,7 +119,7 @@ async function sessionFixture(t: TestContext, opts: {
 				});
 			case "/chat/completions": {
 				const body = await request.json();
-				chats.push(body.messages.findLast((m: { role: string }) => m.role === "user").content);
+				chats.push(body.messages.findLast((m: { role: string }) => m.role === "user").content[0].text);
 				sent.push(body.reasoning_effort);
 				if (opts.retry && sent.length === 1) return new Response("busy", { status: 503 });
 				const read = opts.read && sent.length === 1;

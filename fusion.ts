@@ -1,3 +1,5 @@
+import { excerpt } from "./prompt.ts";
+
 export const FUSION_MODEL_ID = "fusion";
 
 // The `/auto` tier of each Fusion effort. Copilot bills a request with a token from `balance` as Fusion (Standard) and
@@ -134,7 +136,7 @@ async function select({ origin, headers, prompt, hasImage, signal }: RoutingRequ
 			method: "POST",
 			headers: { ...headers, "Content-Type": "application/json", "X-GitHub-Api-Version": "2026-09-21" },
 			body: JSON.stringify({
-				prompt: Array.from(prompt).slice(0, PROMPT_LIMIT).join(""),
+				prompt: excerpt(prompt, PROMPT_LIMIT, "codePoint"),
 				tier,
 				fusion: true,
 				...(hasImage ? { has_image: true } : {}),

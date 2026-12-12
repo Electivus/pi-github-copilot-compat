@@ -3,6 +3,7 @@ import { dirname, join } from "node:path";
 import type { Api, Model, ModelThinkingLevel, UserMessage } from "@earendil-works/pi-ai";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext, type ExtensionVirtualModel } from "@earendil-works/pi-coding-agent";
 import { FUSION_EFFORTS } from "./fusion.ts";
+import { excerpt, requestText } from "./prompt.ts";
 
 export const DECISION_MODEL = "gpt-6-luna-decisions";
 const FLAG = "copilot-auto-effort";
@@ -40,7 +41,7 @@ async function classify(ctx: ExtensionContext, provider: string, text: string, s
 		const classifier = registry.findOfType?.("classifier", provider, DECISION_MODEL);
 		if (!classifier) return undefined;
 		const pending = registry.classify(classifier, {
-			state: { request: text.slice(0, 4000).replace(/[\uD800-\uDBFF]$/u, "") },
+			state: { request: excerpt(text, 4_000, "utf16") },
 			questions: {
 				effort: {
 					type: "score",
@@ -264,8 +265,7 @@ export function registerAutoEffort(
 		if (allowed.length < 2) return undefined;
 		const previous = state.previous?.model === model.id && allowed.includes(state.previous.level)
 			? state.previous.level : undefined;
-		const text = (typeof message.content === "string" ? message.content :
-			message.content.filter((part) => part.type === "text").map((part) => part.text).join("\n")).trim();
+		const text = requestText(message).trim();
 		if (!text || (text.length < 64 && confirmations.has(text.toLowerCase().replace(/[.?! ]+$/u, "")))) return previous;
 		const before = pi.getThinkingLevel();
 		const cancel = state.controller.signal;
