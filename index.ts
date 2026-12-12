@@ -187,9 +187,9 @@ export default function (pi: ExtensionAPI) {
 	};
 	// A new, resumed or forked session shows its own cost, or none yet.
 	pi.on("session_start", ({ reason }, ctx) => {
-		auto.start(reason, ctx);
 		active = undefined;
 		if (ctx.model?.provider === id) render(ctx);
+		return auto.start(reason, ctx);
 	});
 	pi.on("after_provider_response", ({ headers }, ctx) => {
 		const snapshot = ctx.model?.provider === id ? quotaFromHeaders(headers) : undefined;

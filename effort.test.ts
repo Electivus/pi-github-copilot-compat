@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -12,6 +12,8 @@ import {
 	parseArgs,
 	SessionManager,
 	SettingsManager,
+	type SessionStartEvent,
+	type ThinkingLevelSelectEvent,
 } from "@earendil-works/pi-coding-agent";
 import { DECISION_MODEL, effortForScore, explicitThinking } from "./effort.ts";
 import extension from "./index.ts";
@@ -67,10 +69,20 @@ async function sessionFixture(t: TestContext, opts: {
 	args?: string[];
 	read?: boolean;
 	retry?: boolean;
+	agentDir?: string;
+	reason?: SessionStartEvent["reason"];
+	delayThinking?: (event: ThinkingLevelSelectEvent) => Promise<void> | undefined;
 } = {}) {
 	const cli = opts.args && parseArgs(opts.args);
 	if (opts.args) t.mock.property(process, "argv", [...process.argv.slice(0, 2), ...opts.args]);
 	const root = mkdtempSync(join(tmpdir(), "pi-auto-effort-"));
+	const agentDir = opts.agentDir ?? join(root, "agent");
+	const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+	process.env.PI_CODING_AGENT_DIR = agentDir;
+	t.after(() => {
+		if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+	});
 	writeFileSync(join(root, "example.txt"), "read the test fixture");
 	t.after(() => rmSync(root, { recursive: true, force: true }));
 	const credentials = new InMemoryCredentialStore();
@@ -79,6 +91,7 @@ async function sessionFixture(t: TestContext, opts: {
 	const answers: ((request: Request) => Response | Promise<Response>)[] = [];
 	const sent: (string | undefined)[] = [];
 	const errors: string[] = [];
+	const notifications: { message: string; type?: string }[] = [];
 	t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
 		const request = new Request(input, init);
 		assert.equal(new URL(request.url).host, host);
@@ -121,7 +134,7 @@ async function sessionFixture(t: TestContext, opts: {
 	const eventBus = createEventBus();
 	const services = await createAgentSessionServices({
 		cwd: root,
-		agentDir: join(root, "agent"),
+		agentDir,
 		modelRuntime,
 		settingsManager,
 		extensionFlagValues: cli?.unknownFlags,
@@ -129,7 +142,7 @@ async function sessionFixture(t: TestContext, opts: {
 			eventBus,
 			extensionFactories: [
 				// Delivery to the provider can be asynchronous even though setThinkingLevel is synchronous.
-				{ name: "earlier", factory: (pi) => { pi.on("thinking_level_select", async () => {}); } },
+				{ name: "earlier", factory: (pi) => { pi.on("thinking_level_select", async (event) => opts.delayThinking?.(event)); } },
 				{ name: "copilot", factory: extension },
 			],
 			noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
@@ -140,9 +153,13 @@ async function sessionFixture(t: TestContext, opts: {
 	const { session } = await createAgentSessionFromServices({
 		services, sessionManager: SessionManager.inMemory(root), model, thinkingLevel: cli?.thinking,
 		tools: opts.read ? ["read"] : [],
+		sessionStartEvent: opts.reason ? { type: "session_start", reason: opts.reason } : undefined,
 	});
 	t.after(() => session.dispose());
 	await session.bindExtensions({ mode: "print", onError: (error) => errors.push(error.error) });
+	t.mock.method(session.extensionRunner.getUIContext(), "notify", (message: string, type?: string) => {
+		notifications.push({ message, type });
+	});
 	const prompt = async (text: string) => {
 		await session.prompt(text);
 		assert.deepEqual(errors, []);
@@ -153,7 +170,7 @@ async function sessionFixture(t: TestContext, opts: {
 		assert.deepEqual(errors, []);
 		return enabled;
 	};
-	return { session, prompt, queryAutoEffort, settingsManager, requests, answers, sent, credentials, modelRuntime };
+	return { session, prompt, queryAutoEffort, settingsManager, requests, answers, sent, credentials, modelRuntime, notifications };
 }
 
 test("the effort query replies synchronously for the active parent session and eligible child models", async (t) => {
@@ -269,6 +286,156 @@ test("switching away and back does not re-enable automatic effort", async (t) =>
 	await prompt("Next question");
 	assert.deepEqual(sent, ["low", "high"]);
 	assert.equal(requests.length, 1);
+});
+
+function sharedAgentDir(t: TestContext): string {
+	const path = mkdtempSync(join(tmpdir(), "pi-auto-effort-default-"));
+	t.after(() => rmSync(path, { recursive: true, force: true }));
+	return path;
+}
+
+test("only the global opt-in persists across Pi sessions, and global off clears it", async (t) => {
+	const agentDir = sharedAgentDir(t);
+	await t.test("temporary opt-in", async (t) => {
+		const { prompt, queryAutoEffort } = await sessionFixture(t, { agentDir });
+		await prompt("/copilot-effort auto");
+		assert.equal(queryAutoEffort(), true);
+	});
+	await t.test("save the global default and pause this session", async (t) => {
+		const { prompt, queryAutoEffort, notifications, session, modelRuntime } = await sessionFixture(t, { agentDir });
+		assert.equal(queryAutoEffort(), false);
+		await prompt("/copilot-effort auto --global");
+		await prompt("/copilot-effort auto --global");
+		assert.equal(queryAutoEffort(), true);
+		await prompt("/copilot-effort off");
+		await session.setModel(modelRuntime.getModel(id, "fusion-high")!);
+		assert.equal(queryAutoEffort(), false);
+		await prompt("/copilot-effort status");
+		assert.deepEqual(notifications.at(-1), {
+			message: "Copilot automatic effort off. Global default on.", type: "info",
+		});
+	});
+	for (const reason of ["startup", "new", "resume", "fork"] as const) {
+		await t.test(reason, async (t) => {
+			const { prompt, queryAutoEffort, answers, sent, session } = await sessionFixture(t, { agentDir, reason });
+			assert.equal(queryAutoEffort(), true);
+			answers.push(() => decision(0));
+			await prompt("List the branches");
+			assert.deepEqual(sent, ["low"]);
+			await prompt("/copilot-effort off");
+			assert.equal(queryAutoEffort(), false);
+			await session.reload();
+			assert.equal(queryAutoEffort(), true);
+		});
+	}
+	await t.test("clear the global default", async (t) => {
+		const { prompt, queryAutoEffort, notifications } = await sessionFixture(t, { agentDir });
+		await prompt("/copilot-effort off --global");
+		await prompt("/copilot-effort off --global");
+		await prompt("/copilot-effort status");
+		assert.equal(queryAutoEffort(), false);
+		assert.deepEqual(notifications.at(-1), {
+			message: "Copilot automatic effort off. Global default off.", type: "info",
+		});
+	});
+	await t.test("later session stays off", async (t) => {
+		const { prompt, requests, sent } = await sessionFixture(t, { agentDir });
+		await prompt("List the branches");
+		assert.deepEqual(requests, []);
+		assert.deepEqual(sent, ["high"]);
+	});
+});
+
+test("global auto follows eligible models and drops the previous choice at each switch", async (t) => {
+	const delayed = Promise.withResolvers<void>();
+	const { prompt, queryAutoEffort, answers, sent, session, modelRuntime, settingsManager } = await sessionFixture(t, {
+		modelId: "fusion",
+		delayThinking: ({ previousLevel, level }) => previousLevel === "high" && level === "medium" ? delayed.promise : undefined,
+		credential: account({
+			modelInfo: { [claude]: { name: "Haiku", efforts: [...levels] }, [luna]: { name: "Luna", efforts: ["high"] } },
+		}),
+	});
+	const select = (model: string) => session.setModel(modelRuntime.getModel(id, model)!);
+	await prompt("/copilot-effort auto --global");
+	answers.push(() => decision(0));
+	await prompt("List the branches");
+	settingsManager.setDefaultThinkingLevel("medium");
+	await select("fusion-high");
+	assert.equal(session.thinkingLevel, "medium");
+	delayed.resolve();
+	await new Promise<void>((resolve) => setImmediate(resolve));
+	assert.equal(queryAutoEffort(), true);
+	answers.push(() => decision(0.74));
+	await prompt("Explain the current branch policy");
+	assert.deepEqual(sent, ["low", "medium"]);
+	await select(`${luna}-ws`);
+	assert.equal(queryAutoEffort(), false);
+	await select(claude);
+	assert.equal(queryAutoEffort(), true);
+	answers.push(() => decision(0));
+	await prompt("Show only the current branch");
+	assert.deepEqual(sent, ["low", "medium", "low"]);
+	const beforeSwitch = session.thinkingLevel;
+	await select("fusion");
+	assert.equal(session.thinkingLevel, beforeSwitch);
+	session.setThinkingLevel("high");
+	await new Promise<void>((resolve) => setImmediate(resolve));
+	assert.equal(queryAutoEffort(), false);
+	await select(claude);
+	assert.equal(queryAutoEffort(), false);
+	await prompt("Check the current branch");
+	assert.deepEqual(sent, ["low", "medium", "low", "medium"]);
+	await prompt("/copilot-effort auto");
+	await select("fusion-high");
+	assert.equal(queryAutoEffort(), true);
+});
+
+test("explicit CLI or saved thinking takes precedence over the global default", async (t) => {
+	const agentDir = sharedAgentDir(t);
+	await t.test("enable", async (t) => {
+		const { prompt } = await sessionFixture(t, { agentDir });
+		await prompt("/copilot-effort auto --global");
+	});
+	for (const args of [["--thinking", "high"], ["--model", `${id}/${claude}:high`]]) {
+		await t.test(args[0], async (t) => {
+			const { prompt, queryAutoEffort, requests, sent, session, modelRuntime } = await sessionFixture(t, { agentDir, args });
+			assert.equal(queryAutoEffort(), false);
+			await session.setModel(modelRuntime.getModel(id, "fusion")!);
+			assert.equal(queryAutoEffort(), false);
+			await session.reload();
+			assert.equal(queryAutoEffort(), false);
+			await prompt("Check the answer");
+			assert.deepEqual(requests, []);
+			assert.deepEqual(sent, ["high"]);
+		});
+	}
+	await t.test("saved thinking on the direct or routed model", async (t) => {
+		const { prompt, queryAutoEffort, requests, sent, session, modelRuntime } = await sessionFixture(t, {
+			agentDir, saved: { [`${id}/${claude}`]: "medium" },
+		});
+		assert.equal(queryAutoEffort("fusion"), false);
+		await prompt("Check the direct answer");
+		await session.setModel(modelRuntime.getModel(id, "fusion-high")!);
+		assert.equal(queryAutoEffort("fusion"), true);
+		await prompt("Check the routed answer");
+		assert.deepEqual(requests, []);
+		assert.deepEqual(sent, ["medium", "medium"]);
+	});
+});
+
+test("an unrelated file at the preference path is neither an opt-in nor overwritten or removed", async (t) => {
+	const agentDir = sharedAgentDir(t);
+	const marker = join(agentDir, "copilot-auto-effort");
+	writeFileSync(marker, "unrelated content");
+	const { prompt, queryAutoEffort, notifications } = await sessionFixture(t, { agentDir });
+	assert.equal(queryAutoEffort(), false);
+	for (const [command, action] of [["status", "read"], ["auto --global", "save"], ["off --global", "clear"]]) {
+		await prompt(`/copilot-effort ${command}`);
+		assert.equal(notifications.at(-1)?.type, "warning");
+		assert.match(notifications.at(-1)?.message ?? "", new RegExp(`Could not ${action}`));
+	}
+	assert.equal(queryAutoEffort(), false);
+	assert.equal(readFileSync(marker, "utf8"), "unrelated content");
 });
 
 test("an explicit scope for the physical model on Fusion takes precedence", async (t) => {

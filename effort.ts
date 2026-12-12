@@ -1,6 +1,7 @@
-// Automatic effort is scoped to the selected model in the current Pi session.
+import { lstatSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import type { Api, Model, ModelThinkingLevel, UserMessage } from "@earendil-works/pi-ai";
-import type { ExtensionAPI, ExtensionContext, ExtensionVirtualModel } from "@earendil-works/pi-coding-agent";
+import { getAgentDir, type ExtensionAPI, type ExtensionContext, type ExtensionVirtualModel } from "@earendil-works/pi-coding-agent";
 import { FUSION_EFFORTS } from "./fusion.ts";
 
 export const DECISION_MODEL = "gpt-6-luna-decisions";
@@ -10,6 +11,7 @@ const LEVELS = ["low", "medium", "high"] as const;
 type Level = (typeof LEVELS)[number];
 type RouteRequest = Parameters<ExtensionVirtualModel["route"]>[0];
 type Target = Model<Api>;
+const modelKey = (model?: Target) => model && `${model.provider}/${model.id}`;
 
 const confirmations = new Set([
 	"ok", "okay", "yes", "continue", "proceed", "go ahead", "go on", "keep going", "retry", "try again", "do it", "do that",
@@ -68,7 +70,6 @@ type Selection = {
 	model: string;
 	ctx: ExtensionContext;
 	controller: AbortController;
-	changes: { from: ModelThinkingLevel; to: ModelThinkingLevel }[];
 	previous?: { model: string; level: Level };
 	temporary?: { original: ModelThinkingLevel; applied: Level };
 };
@@ -79,12 +80,39 @@ export function explicitThinking(args: readonly string[]): boolean {
 		(arg === "--model" && /:(off|minimal|low|medium|high|xhigh|max)$/.test(args[i + 1] ?? "")));
 }
 
+function markerExists(path: string): boolean {
+	const marker = lstatSync(path, { throwIfNoEntry: false });
+	if (marker && (!marker.isFile() || marker.size !== 0)) throw new Error("The preference path must be an empty regular file.");
+	return marker !== undefined;
+}
+
+function writeDefault(path: string, enabled: boolean) {
+	if (enabled) {
+		mkdirSync(dirname(path), { recursive: true });
+		try {
+			writeFileSync(path, "", { flag: "wx", mode: 0o600 });
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "EEXIST" || !markerExists(path)) throw error;
+		}
+	} else if (markerExists(path)) {
+		try {
+			unlinkSync(path);
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+		}
+	}
+}
+
 export function registerAutoEffort(
 	pi: ExtensionAPI,
 	provider: { id: string; automaticLevels(model: Target): ModelThinkingLevel[] },
 	savedLevel: (model: Target) => ModelThinkingLevel | undefined,
 ) {
+	const marker = join(getAgentDir(), FLAG);
+	let overridden = false;
 	let selection: Selection | undefined;
+	const observed: { model?: string; level?: ModelThinkingLevel } = {};
+	const changes: { from: ModelThinkingLevel; to: ModelThinkingLevel }[] = [];
 	const active = (ctx: ExtensionContext) =>
 		selection && ctx.model?.provider === provider.id && ctx.model.id === selection.model &&
 		selection.session === ctx.sessionManager.getSessionId() ? selection : undefined;
@@ -104,19 +132,43 @@ export function registerAutoEffort(
 		selection = undefined;
 		show(ctx);
 	};
-	const setLevel = (state: Selection, level: ModelThinkingLevel) => {
+	const warn = (ctx: ExtensionContext, message: string) => {
+		if (ctx.hasUI) ctx.ui.notify(message, "warning");
+		else console.error(message);
+	};
+	const readDefault = (ctx: ExtensionContext) => {
+		try {
+			return markerExists(marker);
+		} catch (error) {
+			warn(ctx, `Could not read the Copilot effort default. ${(error as Error).message}`);
+			return false;
+		}
+	};
+	const rememberModelChange = (selected?: Target) => {
+		const model = modelKey(selected);
+		if (model === observed.model) return;
+		const level = pi.getThinkingLevel?.();
+		// Pi applies the new model's level before model_select. Its event can arrive before or after.
+		if (observed.level !== undefined && level !== undefined && observed.level !== level) {
+			changes.push({ from: observed.level, to: level });
+		}
+		observed.model = model;
+		observed.level = level;
+	};
+	const setLevel = (level: ModelThinkingLevel) => {
 		const from = pi.getThinkingLevel();
 		if (from === level) return;
 		// Another extension can delay delivery of thinking_level_select past this call.
-		state.changes.push({ from, to: level });
+		changes.push({ from, to: level });
 		pi.setThinkingLevel(level);
+		observed.level = pi.getThinkingLevel();
 	};
 	const restore = (ctx: ExtensionContext) => {
 		const state = active(ctx);
 		if (!state?.temporary) return;
 		const { original, applied } = state.temporary;
 		state.temporary = undefined;
-		if (pi.getThinkingLevel() === applied) setLevel(state, original);
+		if (pi.getThinkingLevel() === applied) setLevel(original);
 	};
 	const ineligibleReason = (model: Target, ctx: ExtensionContext) => {
 		if (fixed(model, ctx)) return "A saved or scoped thinking level takes precedence.";
@@ -129,10 +181,11 @@ export function registerAutoEffort(
 	};
 	const enable = (ctx: ExtensionContext) => {
 		const model = ctx.model;
-		if (!model || model.provider !== provider.id) return "Select a Copilot compatibility model first.";
+		if (!model?.id || model.provider !== provider.id) return "Select a Copilot compatibility model first.";
 		const reason = ineligibleReason(model, ctx);
 		if (reason) return reason;
-		selection = { session: ctx.sessionManager.getSessionId(), model: model.id, ctx, changes: [], controller: new AbortController() };
+		stop(ctx);
+		selection = { session: ctx.sessionManager.getSessionId(), model: model.id, ctx, controller: new AbortController() };
 		show(ctx, "Copilot effort: auto");
 		return undefined;
 	};
@@ -151,31 +204,53 @@ export function registerAutoEffort(
 		description: "Let Copilot classify user text for low, medium or high effort on the initial model (may use credits)",
 	});
 	pi.registerCommand("copilot-effort", {
-		description: "Automatic reasoning for this model: auto, off or status. Sends user text to Copilot Decisions.",
+		description: "Set automatic Copilot effort with auto, off or status. Use --global to save a default. Sends user text to Copilot Decisions.",
 		async handler(args, ctx) {
-			switch (args.trim()) {
-				case "auto": {
-					if (!ctx.isIdle()) return ctx.ui.notify("Wait until Pi is idle to enable automatic effort.", "warning");
-					const reason = enable(ctx);
-					return ctx.ui.notify(reason ?? "Copilot automatic effort on. Classification may use credits.", reason ? "warning" : "info");
+			const command = args.trim().replace(/\s+/g, " ");
+			if (command === "" || command === "status") {
+				const status = `Copilot automatic effort ${active(ctx) ? "on" : "off"}.`;
+				try {
+					return ctx.ui.notify(`${status} Global default ${markerExists(marker) ? "on" : "off"}.`, "info");
+				} catch (error) {
+					return ctx.ui.notify(`${status} Could not read the Copilot effort default. ${(error as Error).message}`, "warning");
 				}
-				case "off":
-					restore(ctx);
-					stop(ctx);
-					return ctx.ui.notify("Copilot automatic effort off.", "info");
-				case "":
-				case "status":
-					return ctx.ui.notify(active(ctx) ? "Copilot automatic effort on." : "Copilot automatic effort off.", "info");
-				default:
-					return ctx.ui.notify("Usage: /copilot-effort auto | off | status", "warning");
 			}
+			const change = /^(auto|off)( --global)?$/.exec(command);
+			if (!change) return ctx.ui.notify("Usage: /copilot-effort auto [--global] | off [--global] | status", "warning");
+			const enabled = change[1] === "auto";
+			const global = !!change[2];
+			if (enabled && !ctx.isIdle()) return ctx.ui.notify("Wait until Pi is idle to enable automatic effort.", "warning");
+			if (global) {
+				try {
+					writeDefault(marker, enabled);
+				} catch (error) {
+					return ctx.ui.notify(`Could not ${enabled ? "save" : "clear"} the Copilot effort default. ${(error as Error).message}`, "warning");
+				}
+			}
+			if (!enabled) {
+				overridden = true;
+				restore(ctx);
+				stop(ctx);
+				return ctx.ui.notify(global ? "Copilot automatic effort off. Global default off." : "Copilot automatic effort off for this session.", "info");
+			}
+			const reason = enable(ctx);
+			if (!reason || global) overridden = false;
+			const status = reason
+				? `Copilot automatic effort off. ${reason}`
+				: "Copilot automatic effort on. Classification may use credits.";
+			return ctx.ui.notify(global ? `Global default on. ${status}` : status, reason ? "warning" : "info");
 		},
 	});
 	pi.on("thinking_level_select", ({ level, previousLevel }, ctx) => {
-		if (!selection) return;
-		const own = selection.changes.findIndex(({ from, to }) => from === previousLevel && to === level);
-		if (own === -1) stop(ctx);
-		else selection.changes.splice(own, 1);
+		rememberModelChange(ctx.model);
+		const own = changes.findIndex(({ from, to }) => from === previousLevel && to === level);
+		if (own !== -1) {
+			changes.splice(own, 1);
+			return;
+		}
+		observed.level = pi.getThinkingLevel();
+		overridden = true;
+		stop(ctx);
 	});
 	pi.on("agent_settled", (_event, ctx) => restore(ctx));
 	pi.on("session_tree", (_event, ctx) => {
@@ -207,17 +282,33 @@ export function registerAutoEffort(
 	}
 
 	return {
-		start(reason: string, ctx: ExtensionContext) {
+		async start(reason: string, ctx: ExtensionContext) {
 			stop(ctx);
-			if (reason !== "startup" || !pi.getFlag(FLAG) || explicitThinking(process.argv.slice(2))) return;
-			const warning = enable(ctx);
-			if (warning) {
-				if (ctx.hasUI) ctx.ui.notify(warning, "warning");
-				else console.error(`Copilot automatic effort is off. ${warning}`);
+			observed.model = modelKey(ctx.model);
+			observed.level = pi.getThinkingLevel?.();
+			changes.length = 0;
+			overridden = (reason === "startup" || reason === "reload") && explicitThinking(process.argv.slice(2));
+			if (overridden) return;
+			const flag = reason === "startup" && pi.getFlag(FLAG);
+			if (!flag && !readDefault(ctx)) return;
+			if (reason === "reload" && ctx.model?.id && ctx.model.provider === provider.id &&
+				!ctx.modelRegistry.findOfType?.("classifier", provider.id, DECISION_MODEL)) {
+				// Pi registers the new provider during reload before its catalog refresh completes.
+				try {
+					await ctx.modelRegistry.refresh({ allowNetwork: false, providers: [provider.id] });
+				} catch (error) {
+					warn(ctx, `Could not refresh the Copilot catalog after reload. ${(error as Error).message}`);
+				}
 			}
+			if (overridden) return;
+			const reasonDisabled = enable(ctx);
+			if (flag && reasonDisabled) warn(ctx, `Copilot automatic effort is off. ${reasonDisabled}`);
 		},
 		selected(model: Target, ctx: ExtensionContext) {
-			if (selection && (model.provider !== provider.id || model.id !== selection.model)) stop(ctx);
+			rememberModelChange(model);
+			if (active(ctx)) return;
+			stop(ctx);
+			if (!overridden && readDefault(ctx)) enable(ctx);
 		},
 		// Pi awaits message_end before building the request, including queued user messages.
 		// Setting the level here also records the dispatched level on the assistant message.
@@ -229,7 +320,7 @@ export function registerAutoEffort(
 			if (!level || state !== active(ctx)) return;
 			const original = state.temporary?.original ?? pi.getThinkingLevel();
 			state.temporary = { original, applied: level };
-			setLevel(state, level);
+			setLevel(level);
 		},
 		// Fusion can only check a physical model after /auto has chosen it.
 		async routed(model: Target, request: RouteRequest, ctx: ExtensionContext) {
