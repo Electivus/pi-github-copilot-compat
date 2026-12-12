@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.25.0]
+
+### Added
+
+- Automatic effort can rise one supported step during long or failing tool runs. Pi session tests cover the outgoing effort, retries and manual changes.
+
 ## [0.24.0]
 
 ### Added
