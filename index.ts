@@ -393,7 +393,7 @@ export function createCopilotCompatProvider(
 					const sent: OpenAICompletionsOptions = completionsOptions(model, context, options);
 					sent.reasoningEffort = acceptedLevel(request, sent.reasoningEffort);
 					return withErrorHints(request, sent, (hinted) =>
-						withOneHourCacheWrites(request, hinted, (counted) => completions.stream(request, context, counted)),
+						withCacheWrites(request, hinted, (counted) => completions.stream(request, context, counted)),
 					);
 				},
 				streamSimple: (model, transcript, options) => {
@@ -404,7 +404,7 @@ export function createCopilotCompatProvider(
 						reasoning: acceptedLevel(request, options?.reasoning),
 					};
 					return withErrorHints(request, sent, (hinted) =>
-						withOneHourCacheWrites(request, hinted, (counted) => completions.streamSimple(request, context, counted)),
+						withCacheWrites(request, hinted, (counted) => completions.streamSimple(request, context, counted)),
 					);
 				},
 			},
@@ -563,6 +563,9 @@ function exposedModels(catalog: readonly Model<Api>[], limits: CatalogLimits): M
 				provider: id,
 				name: `${model.name} (WebSocket)`,
 				promptCache: { short: 1800 },
+				compat: model.id === "mai-code-2" || model.id === "mai-code-2-flash"
+					? { ...model.compat, supportsLongCacheRetention: false }
+					: model.compat,
 			});
 		}
 		const window = limits.contextWindows[model.id];
@@ -717,28 +720,28 @@ function markLongCache(payload: Record<string, unknown>): void {
 	}
 }
 
-// Copilot lists a reply's billed tokens by kind in `copilot_usage.token_details`, next to `usage`. Pi's Chat
-// Completions adapter reads only `usage`, which never says that a cache write lasts one hour, so Pi priced that write
-// as input, or as a five-minute write when `usage` names it.
-function withOneHourCacheWrites<T extends StreamOptions>(
+type CacheWrites = { total: number; oneHour?: number };
+
+// Pi reads only `usage`, which can omit cache writes and does not say how long they last.
+function withCacheWrites<T extends StreamOptions>(
 	model: Model<Api>,
 	options: T,
 	start: (options: T) => AssistantMessageEventStream,
 ): AssistantMessageEventStream {
-	let oneHour: number | undefined;
+	let writes: CacheWrites | undefined;
 	const observe = options.onProviderStreamEvent;
 	const source = start({
 		...options,
 		onProviderStreamEvent: (data, eventModel) => {
 			const chunk = asRecord(data);
 			// Pi takes the usage of the last chunk that has one, so the count is the one listed with it.
-			if (chunk?.usage) oneHour = oneHourCacheWrites(chunk.copilot_usage);
+			if (chunk?.usage) writes = billedCacheWrites(chunk.copilot_usage);
 			return observe?.(data, eventModel);
 		},
 	});
 	async function* counted() {
 		for await (const event of source) {
-			if (oneHour !== undefined && event.type === "done") countOneHourWrites(model, event.message.usage, oneHour);
+			if (writes && event.type === "done") countCacheWrites(model, event.message.usage, writes);
 			yield event;
 		}
 	}
@@ -772,28 +775,31 @@ function withErrorHints<T extends StreamOptions>(
 	return lazyStream(model, async () => hinted(), undefined, options.signal);
 }
 
-function oneHourCacheWrites(copilotUsage: unknown): number | undefined {
+function billedCacheWrites(copilotUsage: unknown): CacheWrites | undefined {
 	const details = asRecord(copilotUsage)?.token_details;
 	if (!Array.isArray(details)) return undefined;
-	let total: number | undefined;
+	let writes: CacheWrites | undefined;
 	for (const detail of details) {
 		const row = asRecord(detail);
-		if (row?.token_type !== "cache_write_1h") continue;
+		if (row?.token_type !== "cache_write" && row?.token_type !== "cache_write_1h") continue;
 		const count = row.token_count;
 		if (typeof count !== "number" || !Number.isSafeInteger(count) || count < 0) return undefined;
-		total = (total ?? 0) + count;
+		writes ??= { total: 0 };
+		writes.total += count;
+		if (!Number.isSafeInteger(writes.total)) return undefined;
+		if (row.token_type === "cache_write_1h") writes.oneHour = (writes.oneHour ?? 0) + count;
 	}
-	return total;
+	return writes;
 }
 
-// `prompt_tokens` includes every cache write, and Pi counts as input the part that `usage` does not name as a write.
-// The one-hour writes come out of that part. A count that does not fit in it leaves Pi's figures as they were.
-function countOneHourWrites(model: Model<Api>, usage: Usage, oneHour: number): void {
-	const unnamed = Math.max(0, oneHour - usage.cacheWrite);
+// `prompt_tokens` includes every write. Move only the writes Pi still counts as input.
+function countCacheWrites(model: Model<Api>, usage: Usage, writes: CacheWrites): void {
+	if (!Number.isSafeInteger(usage.cacheWrite) || usage.cacheWrite < 0) return;
+	const unnamed = Math.max(0, writes.total - usage.cacheWrite);
 	if (unnamed > usage.input) return;
 	usage.input -= unnamed;
 	usage.cacheWrite += unnamed;
-	usage.cacheWrite1h = oneHour;
+	if (writes.oneHour !== undefined) usage.cacheWrite1h = writes.oneHour;
 	calculateCost(model, usage);
 }
 

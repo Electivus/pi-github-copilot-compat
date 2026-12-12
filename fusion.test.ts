@@ -49,7 +49,12 @@ const opus = "claude-opus-5.5";
 const sonnet = "claude-sonnet-5.5";
 const day = 24 * 60 * 60 * 1_000;
 
-type Frame = { model: string; input: { type?: string; encrypted_content?: string }[] };
+type Frame = {
+	model: string;
+	input: { type?: string; encrypted_content?: string }[];
+	prompt_cache_key?: string;
+	prompt_cache_retention?: string;
+};
 type Handler = (event: unknown, ctx: unknown) => unknown;
 
 function fakeCredential(overrides?: Partial<OAuthCredential>): OAuthCredential {
@@ -353,6 +358,30 @@ test("a user request routes through /auto and the session's request runs on the 
 	assert.equal(reply.provider, provider.id);
 	assert.equal(reply.model, `${routed}-ws`);
 });
+
+for (const [id, retention] of [
+	["mai-code-2", undefined],
+	["mai-code-2-flash", undefined],
+	["mai-code-1.1-flash", "24h"],
+	["gpt-6-luna", "24h"],
+] as const) {
+	test(`long cache retention on ${id}-ws keeps the session key directly and through Fusion`, async (t) => {
+		const credential = fakeCredential({ availableModelIds: [id], webSocketModelIds: [id], chatCompletionsModelIds: [] });
+		const { models, catalogModel, route, answers, sockets, runs } = await harness(t, { credential });
+		const context = userAsks("Hello");
+		const env = { PI_CACHE_RETENTION: "long" };
+		stopped(await models.completeSimple(catalogModel(`${id}-ws`), context, { sessionId: "direct", env }));
+		answers.push(() => selection(id, "fusion-token"));
+		const { model } = await route(context, "routed");
+		stopped(await models.completeSimple(model, context, { sessionId: "routed", env }));
+
+		assert.deepEqual(runs(), [[id, null], [id, "fusion-token"]]);
+		assert.deepEqual(
+			sockets.map(({ frames: [frame] }) => [frame.prompt_cache_key, frame.prompt_cache_retention]),
+			[["direct", retention], ["routed", retention]],
+		);
+	});
+}
 
 test("a request with another session ID, with none, or for another model carries no token at 2025-05-01", async (t) => {
 	const { ask, send, routing, answers, sockets } = await harness(t);
