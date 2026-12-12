@@ -18,7 +18,7 @@ const fixture = join(import.meta.dirname, "offline.mjs");
 const provider = "github-copilot-compat";
 const haiku = "claude-haiku-5.5";
 const luna = "gpt-6-luna";
-const levels = ["low", "medium", "high"];
+const levels = feature === "effort" ? ["low", "medium", "high", "xhigh", "max"] : ["low", "medium", "high"];
 const proof = mkdtempSync(join(tmpdir(), `pi-compat-${feature}-`));
 const home = join(proof, "work");
 const agent = join(home, "agent");
@@ -178,6 +178,25 @@ async function effort() {
 		assert.equal((await prompt("Use my manual level")).thinkingLevel, "high");
 		traffic(["/chat/completions", haiku, "high"]);
 		markers([]);
+	});
+	writeFileSync(join(agent, "copilot-effort-routes.json"), JSON.stringify({ routes: [
+		{ when: "Plan a migration across services", effort: "xhigh" },
+		{ when: "Prove an algorithm correct", effort: "max" },
+	] }));
+	const decision = ["/v1/decisions", "gpt-6-luna-decisions", ["max", "none", "xhigh"]];
+	await session(haiku, [], async ({ prompt, rpc, state }) => {
+		const status = await prompt("/copilot-effort status");
+		assert.match(status, /automatic effort off/);
+		assert.match(status, /Effort routes: 2 \(xhigh, max\)/);
+		assert.match(await prompt("/copilot-effort auto --global"), /automatic effort on/);
+		assert.equal((await prompt("Plan a database migration")).thinkingLevel, "xhigh");
+		traffic(decision, ["/chat/completions", haiku, "xhigh"]);
+		assert.equal((await rpc("get_state")).thinkingLevel, state.thinkingLevel);
+	});
+	await session(haiku, [], async ({ prompt, rpc }) => {
+		await rpc("set_model", { provider, modelId: "fusion" });
+		assert.equal((await prompt("Prove this sort is stable")).thinkingLevel, "max");
+		traffic(["/auto", "balance", true], decision, ["/chat/completions", haiku, "max"]);
 	});
 }
 

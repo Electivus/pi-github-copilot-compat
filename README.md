@@ -111,15 +111,47 @@ With context on, Copilot Decisions receives earlier requests from the active con
 
 For both effort and Fusion routing, the extension uses the question following a Pi skill block when present. Pi expands prompt templates without marking the arguments. If the text exceeds the limit and contains whitespace, the extension keeps the beginning and end with an ellipsis between them. This keeps a trailing question but can omit instructions in the middle. The chat model still receives the full prompt.
 
-The extension asks for a score from 0 (`low`) to 2 (`high`), with `medium` at 1. It picks the nearest level both Pi and the account support. A score less than 0.75 away from the previous automatic level on that model keeps that level. For example, a score of 0.74 keeps `low` and 0.75 moves it to `medium` if supported. Higher levels such as `xhigh` and `max` are still available manually where supported. Tools, retries and short confirmations such as “continue” do not trigger another classification. A failed decision or a five-second timeout falls back to the last valid choice on this model or the session level.
+The extension asks Copilot Decisions to score the work, not the length of the message. The default criteria in [effort.ts](effort.ts) are:
+
+| Score | Effort | Kind of work |
+| --- | --- | --- |
+| 0 | `low` | Lookups, simple explanations, or mechanical edits |
+| 1 | `medium` | Well-defined tasks with several steps in a familiar area |
+| 2 | `high` | Difficult debugging, ambiguous requirements, or complex reasoning across components |
+
+The extension picks the nearest of these three levels that both Pi and the account support. A score less than 0.75 away from the previous automatic level on that model keeps that level. For example, a score of 0.74 keeps `low` and 0.75 moves it to `medium` if supported. You can select `xhigh` and `max` manually or [save effort routes](#save-effort-routes) for specific tasks. Tools, retries and short confirmations such as “continue” do not trigger another classification.
+
+If a decision fails or takes more than five seconds, the extension falls back to the last valid level on that model or the session level. With routes configured, the fallback stays within the supported ordinary levels. A short confirmation such as “continue” can keep `max` for the same task. A failed classification for a new task cannot carry it over.
 
 The footer shows the automatic level. On a new decision, `low → high` means the level changed and `high (kept)` means the new decision kept it. A failed classification shows `(fallback)`.
 
-While automatic effort is active, the extension raises effort by one available level after two consecutive rounds in which every tool failed, or after six tool rounds since the last decision or increase. Each assistant reply with tool results counts as one round. A successful result breaks the failure streak. These thresholds are extension choices. The next request uses the higher level on the same model, up to `high`. A retry keeps the effort of the failed request. A new user request starts fresh counters. Manual levels take precedence.
+While automatic effort is active, the extension raises effort by one available level after two consecutive rounds in which every tool failed, or after six tool rounds since the last decision or increase. Each assistant reply with tool results counts as one round. A successful result breaks the failure streak. These thresholds are extension choices. The next request uses the higher level on the same model, up to `high`. A retry keeps the effort of the failed request. With effort routes configured, a Fusion retry uses a supported ordinary level if the model drops the previous level. If neither is available, the extension asks you to select a level manually instead of switching to a different premium level. A new user request starts fresh counters. Manual levels take precedence.
 
-The account catalog must list the classifier at `/v1/decisions` and at least two of the three levels for the target model. Older logins pick up the new catalog field at the next successful renewal or login. Both Chat Completions and WebSocket models qualify. On `fusion` and `fusion-high` the extension checks the model chosen by Copilot before deciding its effort. Automatic effort leaves model selection to the existing router.
+The account catalog must list the classifier at `/v1/decisions`. The model needs at least two supported ordinary levels. With routes configured, one ordinary level and either `xhigh` or `max` also qualify. Older logins pick up the new catalog field at the next successful renewal or login. Both Chat Completions and WebSocket models qualify. On `fusion` and `fusion-high` the extension checks the model chosen by Copilot before deciding its effort. Automatic effort leaves model selection to the existing router.
 
 **Changing effort can cost a cache hit.** On December 12, 2026, with Copilot Business, Pi 1.10.0 and short cache retention, I ran one synthetic conversation per entry. At the first automatic switch from `low` to `high`, Pi reported 6,669 cached input tokens on `gpt-6-luna-ws`, 6,715 on `claude-haiku-5.5` and zero on `gpt-5.6-luna-ws`. The preceding `low` turn on `gpt-5.6-luna-ws` had read 6,651 tokens. All three replies completed. The option works even when a change loses cached input.
+
+#### Save effort routes
+
+To use a different effort for a kind of task, create `copilot-effort-routes.json` in your Pi agent directory. The default path is `~/.pi/agent/copilot-effort-routes.json`. The extension does not read routes from the project. To enable automatic effort across sessions, run `/copilot-effort auto --global`. The file alone does not enable it.
+
+```json
+{
+	"routes": [
+		{ "when": "Update a changelog or correct spelling", "effort": "low" },
+		{ "when": "Design a migration across services", "effort": "xhigh" },
+		{ "when": "Prove a new algorithm correct", "effort": "max" }
+	]
+}
+```
+
+With automatic effort on, the extension sends **all route text** as instructions to Copilot Decisions alongside each score question. Keep secrets out of the file. The rules do not go to chat or Fusion's `/auto` endpoint. They do not select a model.
+
+The extension asks Decisions to choose the first matching rule's effort or report no match. The choice and score share one request. A match overrides the score. If the model lacks that level, the extension uses the highest supported ordinary level below it, or the lowest ordinary level available. Only an explicit match can select `xhigh` or `max` on a new decision. Without a match, the ordinary score applies.
+
+Use a regular UTF-8 JSON file of at most 16 KiB, not a symlink. Include only `routes`, with up to 16 entries. Each entry takes exactly two fields. Use a nonblank `when` of at most 512 UTF-16 code units after trimming and an `effort` of `low`, `medium`, `high`, `xhigh` or `max`. Several rules can name the same effort.
+
+Restart Pi or run `/reload` after you edit or remove the file. Run `/copilot-effort status` to check the number of loaded routes and their effort levels. If the file is invalid, the extension warns you and ignores all routes. An empty `routes` array or a missing file restores ordinary scoring.
 
 ### Thinking level on WebSocket models
 
@@ -347,9 +379,9 @@ The decision rule is an inference, not a documented service guarantee. The exten
 
 If a scheduled check fails or picks an unreachable model, the extension keeps the working route and retries the check on the next user request. Missing, invalid or disabled policy data or scores leave the session on its existing route without scheduled checks. Normal renewal and image handling still apply.
 
-With `/copilot-effort early on --global` or `--copilot-fusion-early`, a request that Fusion would normally skip can trigger a `drift_check`. This option is off by default. It requires both automatic effort and an active `model_cards` policy. The extension checks early when the last automatic level on the current model was `low` and the new effort score is at least 1.75 out of 2. This cutoff is a local choice, not a Copilot rule.
+With `/copilot-effort early on --global` or `--copilot-fusion-early`, a request that Fusion would normally skip can trigger a `drift_check`. This option is off by default. It requires both automatic effort and an active `model_cards` policy. Without a matching effort route, the extension checks early when the last automatic level was `low` and the new score is at least 1.75 out of 2. With a match, the requested level must rise by at least two steps, such as `medium` to `xhigh` or `high` to `max`. These cutoffs are local choices, not Copilot rules.
 
-An early check sends the usual routing context to `/auto`. The extension uses the same effort score for the model that handles the request, within that model’s supported levels. It does not ask Decisions twice or add a second check when one is due. The effort score alone cannot switch models. If the model-card scores do not warrant a switch or the routing request fails, the next scheduled check stays on the original turn. For example, an extra check on request 3 can keep the model and still leave request 5 due.
+An early check sends the usual routing context to `/auto`. The extension applies the same effort decision to the model that handles the request and checks which levels that model supports. It does not ask Decisions twice or add a second check when one is due. The effort score alone cannot switch models. If the model-card scores do not warrant a switch or the routing request fails, the next scheduled check stays on the original turn. For example, an extra check on request 3 can keep the model and still leave request 5 due.
 
 The session also routes again when Pi compacts it, Pi restarts, the token nears expiry or you switch back to Fusion. A compaction replaces the conversation, so most of the prompt cache is lost anyway, and the session routes again after it, with the last user message in the request that routes. After a manual compaction, and after one Pi makes automatically at the end of a run, before a prompt, or to recover from a context overflow, the next request routes again. When Pi compacts automatically between two requests of an agent run, it has already asked for the next request's model, so that request keeps the session's model and the one after it routes again. When the compaction cut through a turn and kept no message you wrote, which is common in a long agent run, that message is Pi's summary of the conversation. If that routing request fails, or Copilot picks a model this extension cannot reach, the session keeps the model it had and the turn runs on it without an error. The token expires after 24 hours. Five minutes before that, as VS Code does, the next request routes again as on a new session, even after a compaction, so a long request does not outlive its token. A compaction summary or another request that does not route keeps the old token until it expires.
 

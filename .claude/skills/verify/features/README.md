@@ -17,6 +17,6 @@ Read the matching `send`, `receive`, `requests`, and `exit` records in `transcri
 ## Features
 
 - [Model selection](models.md) covers the filtered list, fuzzy startup selection, thinking levels, and context sizes.
-- [Automatic effort](effort.md) covers session opt-in, request effort, restoration, and opt-out.
+- [Automatic effort](effort.md) covers session opt-in, request effort, restoration, opt-out, and persistent effort routes.
 - [Saved defaults](defaults.md) covers global settings, restarts, removal, and one-run flags.
 - [Fusion rerouting](fusion.md) covers direct-model rejection and deferred reselection on both tiers.
