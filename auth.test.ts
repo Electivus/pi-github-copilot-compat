@@ -35,12 +35,12 @@ test("a renewal mints with the GitHub token and the Copilot identity, and keeps 
 		if (request.url === "https://api.approved.ghe.test/copilot_internal/v2/token") {
 			return Response.json({ token, expires_at: 2_000_000_000 });
 		}
-		if (request.url === "https://api.business.githubcopilot.test/models") {
+		if (request.url === "https://api.business.githubcopilot.test/meta") {
 			return Response.json({
-				data: [
+				models: { data: [
 					{ id: "picked", model_picker_enabled: true, policy: { state: "enabled" } },
 					{ id: "hidden", model_picker_enabled: false, policy: { state: "enabled" } },
-				],
+				] },
 			});
 		}
 		assert.fail(`Unexpected request to ${request.url}`);
@@ -63,11 +63,12 @@ test("a renewal mints with the GitHub token and the Copilot identity, and keeps 
 		enterpriseUrl: "approved.ghe.test",
 		availableModelIds: ["picked"],
 	});
+	assert.equal(seen.length, 2);
 	const [mint, models] = seen;
 	assert.equal(mint.headers.get("Authorization"), "Bearer ghu_fake");
 	assert.deepEqual(identityOf(mint.headers), identity);
 	assert.equal(models.headers.get("Authorization"), `Bearer ${token}`);
-	assert.equal(models.headers.get("X-GitHub-Api-Version"), "2026-06-01");
+	assert.equal(models.headers.get("X-GitHub-Api-Version"), "2026-09-21");
 	assert.deepEqual(identityOf(models.headers), identity);
 	assert.deepEqual(await oauth.toAuth(renewed), { apiKey: token, baseUrl: "https://api.business.githubcopilot.test" });
 });
@@ -104,6 +105,17 @@ test("the picker list skips disabled models and models without tools, and only k
 		availableModelIds: ["on"],
 		policyModelIds: ["ask", "unpicked"],
 	});
+	const conflicting = [
+		...data,
+		{ id: "ask", policy: { state: "disabled" } },
+		{ id: "on", capabilities: { supports: { tool_calls: false } } },
+	];
+	for (const rows of [conflicting, conflicting.toReversed()]) {
+		assert.deepEqual(readAccountModels({ data: rows }, false, knows), {
+			availableModelIds: ["unknown-model"],
+			policyModelIds: [],
+		});
+	}
 	assert.throws(() => readAccountModels({}, false, knows), /Invalid Copilot models response/);
 });
 
@@ -129,12 +141,12 @@ test("a login follows slow_down's interval, enables unconfigured models and repo
 					: Response.json({ access_token: "ghu_fake" });
 			case "https://api.github.com/copilot_internal/v2/token":
 				return Response.json({ token, expires_at: 2_000_000_000 });
-			case "https://api.business.githubcopilot.test/models":
+			case "https://api.business.githubcopilot.test/meta":
 				return Response.json({
-					data: [
+					models: { data: [
 						{ id: "on", model_picker_enabled: true, policy: { state: "enabled" } },
 						{ id: "ask", model_picker_enabled: true, policy: { state: "unconfigured" } },
-					],
+					] },
 				});
 			case "https://api.business.githubcopilot.test/models/ask/policy":
 				assert.equal(request.method, "POST");

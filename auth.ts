@@ -8,7 +8,7 @@ import { COPILOT_HEADERS } from "./identity.ts";
 
 // The OAuth app Pi's built-in login uses. Its GitHub tokens mint Copilot tokens for `vscode-chat`.
 const CLIENT_ID = "Iv1.b507a08c87ecfe98";
-const MODELS_API_VERSION = "2026-06-01";
+const MODELS_API_VERSION = "2026-09-21";
 const DEFAULT_BASE_URL = "https://api.individual.githubcopilot.com";
 const REQUEST_TIMEOUT_MS = 5_000;
 // Pi treats a Copilot token as expired five minutes before Copilot does, so a request never carries a dying token.
@@ -19,9 +19,9 @@ const DEFAULT_POLL_SECONDS = 5;
 const MIN_POLL_MS = 1_000;
 const SLOW_DOWN_STEP_MS = 5_000;
 
-type RetryPolicy = { maxRetries: number; maxElapsedMs: number };
+type RetryPolicy = { maxRetries: number; maxElapsedMs: number } | { maxRetries: number; maxDelayMs: number };
 const LOGIN_RETRIES: RetryPolicy = { maxRetries: 2, maxElapsedMs: 5_000 };
-const NO_RETRIES: RetryPolicy = { maxRetries: 0, maxElapsedMs: 0 };
+const REFRESH_RETRIES: RetryPolicy = { maxRetries: 1, maxDelayMs: 5_000 };
 
 type DeviceCode = {
 	deviceCode: string;
@@ -31,7 +31,7 @@ type DeviceCode = {
 	expiresInSeconds: number;
 };
 
-// What a sign-in or a renewal learns from /models: the IDs the picker may show, and the models whose policy the
+// What a sign-in or a renewal learns from the catalog: the IDs the picker may show, and the models whose policy the
 // account has not set yet.
 type AccountModels = { availableModelIds: string[]; policyModelIds: string[] };
 
@@ -41,15 +41,65 @@ export type CopilotCredential = OAuthCredential & {
 };
 
 // `knows` limits the models whose policy a sign-in turns on to those this provider can serve. It gets the model's
-// entry in /models.
+// entry in the catalog.
 export type KnowsModel = (item: Record<string, unknown>) => boolean;
 
-export function copilotOAuth(name: string, knows: KnowsModel): OAuthAuth {
+// The provider projects routes and limits from the very same list as the picker. The raw response
+// lives only for this login/renewal and never goes into the credential.
+type CatalogSource = { models: unknown; availableModelIds: string[] } | { previous: OAuthCredential };
+
+export function copilotOAuth(
+	name: string,
+	knows: KnowsModel,
+	project: (source: CatalogSource) => object = () => ({}),
+): OAuthAuth {
+	async function discover(
+		credential: Awaited<ReturnType<typeof mint>>,
+		signal: AbortSignal,
+		context: { previous: OAuthCredential } | { interaction: ProviderAuthInteraction },
+	): Promise<CopilotCredential> {
+		const { access, enterpriseUrl } = credential;
+		const baseUrl = copilotBaseUrl(access, enterpriseUrl);
+		const previous = "previous" in context ? context.previous : undefined;
+		let models: unknown;
+		try {
+			models = await fetchCatalog(baseUrl, access, signal, previous ? REFRESH_RETRIES : LOGIN_RETRIES);
+		} catch {
+			signal.throwIfAborted();
+			// Keep the last successful snapshot only for the same credential and API origin.
+			if (previous && baseUrl === copilotBaseUrl(previous.access, enterpriseDomain(previous))) {
+				const ids = previous.availableModelIds;
+				const availableModelIds = Array.isArray(ids) && ids.every((id) => typeof id === "string") ? ids : [];
+				return { ...credential, availableModelIds, ...project({ previous }) };
+			}
+		}
+		signal.throwIfAborted();
+		// An access denial, or a first login without a catalog, starts from empty lists.
+		const payload = models ?? { data: [] };
+		const account = readAccountModels(payload, baseUrl === DEFAULT_BASE_URL, knows);
+		const available = new Set(account.availableModelIds);
+		if ("interaction" in context && account.policyModelIds.length > 0) {
+			context.interaction.notify({ type: "progress", message: "Enabling models..." });
+			const enabled = await enableModels(access, account.policyModelIds, enterpriseUrl, signal);
+			// There is no second catalog read to correct the results of these policy requests.
+			for (const id of account.policyModelIds) available.delete(id);
+			for (const id of enabled) available.add(id);
+		}
+		signal.throwIfAborted();
+		const availableModelIds = [...available];
+		return { ...credential, availableModelIds, ...project({ models: payload, availableModelIds }) };
+	}
+
 	return {
 		name,
 		isSubscription: true,
-		login: (interaction) => login(interaction, knows),
-		refresh: (credential, signal) => renew(credential.refresh, enterpriseDomain(credential), signal, knows),
+		async login(interaction) {
+			return discover(await signIn(interaction), interaction.signal, { interaction });
+		},
+		async refresh(previous, signal) {
+			const credential = await mint(previous.refresh, enterpriseDomain(previous), signal);
+			return discover(credential, signal, { previous });
+		},
 		toAuth: async (credential): Promise<ModelAuth> => ({
 			apiKey: credential.access,
 			baseUrl: copilotBaseUrl(credential.access, enterpriseDomain(credential)),
@@ -57,7 +107,7 @@ export function copilotOAuth(name: string, knows: KnowsModel): OAuthAuth {
 	};
 }
 
-async function login(interaction: ProviderAuthInteraction, knows: KnowsModel) {
+async function signIn(interaction: ProviderAuthInteraction) {
 	const { signal } = interaction;
 	const input = await interaction.prompt({
 		type: "text",
@@ -77,25 +127,7 @@ async function login(interaction: ProviderAuthInteraction, knows: KnowsModel) {
 		expiresInSeconds: device.expiresInSeconds,
 	});
 	const githubToken = await pollForGitHubToken(domain, device, signal);
-	const credential = await mint(githubToken, enterprise, signal);
-	const models = await accountModels(credential.access, enterprise, signal, LOGIN_RETRIES, knows);
-	let enabled: string[] = [];
-	if (models.policyModelIds.length > 0) {
-		interaction.notify({ type: "progress", message: "Enabling models..." });
-		enabled = await enableModels(credential.access, models.policyModelIds, enterprise, signal);
-	}
-	return { ...credential, availableModelIds: [...new Set([...models.availableModelIds, ...enabled])] };
-}
-
-async function renew(
-	githubToken: string,
-	enterprise: string | undefined,
-	signal: AbortSignal,
-	knows: KnowsModel,
-): Promise<CopilotCredential> {
-	const credential = await mint(githubToken, enterprise, signal);
-	const { availableModelIds } = await accountModels(credential.access, enterprise, signal, NO_RETRIES, knows);
-	return { ...credential, availableModelIds };
+	return mint(githubToken, enterprise, signal);
 }
 
 async function startDeviceFlow(domain: string, signal: AbortSignal): Promise<DeviceCode> {
@@ -188,31 +220,33 @@ async function mint(githubToken: string, enterprise: string | undefined, signal:
 	};
 }
 
-async function accountModels(
-	copilotToken: string,
-	enterprise: string | undefined,
-	signal: AbortSignal,
-	retry: RetryPolicy,
-	knows: KnowsModel,
-): Promise<AccountModels> {
-	const baseUrl = copilotBaseUrl(copilotToken, enterprise);
-	const response = await fetchWithRetry(
-		`${baseUrl}/models`,
-		{
-			headers: {
-				Accept: "application/json",
-				Authorization: `Bearer ${copilotToken}`,
-				...COPILOT_HEADERS,
-				"X-GitHub-Api-Version": MODELS_API_VERSION,
-			},
+// /meta includes the model catalog at models.data. Fall back only for an unsupported endpoint
+// or an unrecognized envelope. An empty list is authoritative, and a denial clears old routes.
+async function fetchCatalog(baseUrl: string, token: string, signal: AbortSignal, retry: RetryPolicy): Promise<unknown> {
+	if (!URL.canParse(baseUrl) || new URL(baseUrl).origin !== baseUrl || !baseUrl.startsWith("https://")) return undefined;
+	const init: RequestInit = {
+		headers: {
+			Accept: "application/json",
+			Authorization: `Bearer ${token}`,
+			...COPILOT_HEADERS,
+			"X-GitHub-Api-Version": MODELS_API_VERSION,
 		},
-		signal,
-		retry,
-	);
-	if (!response.ok) throw new Error(`${response.status} ${response.statusText}: ${await response.text()}`);
-	// Some Individual accounts mark no model as picker-enabled despite enabled policies. Only that endpoint falls
-	// back to the policy, so other account types keep the picker's own list.
-	return readAccountModels(await response.json(), baseUrl === DEFAULT_BASE_URL, knows);
+		redirect: "error",
+	};
+	for (const path of ["/meta", "/models"]) {
+		signal.throwIfAborted();
+		const response = await fetchWithRetry(baseUrl + path, init, signal, retry);
+		if (!response.ok) {
+			await response.body?.cancel().catch(() => {});
+			if (response.status === 401 || response.status === 403) return undefined;
+			if (response.status === 404 && path === "/meta") continue;
+			throw new Error("Copilot catalog unavailable");
+		}
+		const body: unknown = await response.json();
+		const models = path === "/meta" ? asRecord(body)?.models : body;
+		if (Array.isArray(asRecord(models)?.data)) return models;
+	}
+	throw new Error("Invalid Copilot catalog");
 }
 
 export function readAccountModels(
@@ -222,13 +256,19 @@ export function readAccountModels(
 ): AccountModels {
 	const data = asRecord(payload)?.data;
 	if (!Array.isArray(data)) throw new Error("Invalid Copilot models response");
+	const denied = new Set<string>();
 	const models = data.flatMap((raw) => {
 		const item = asRecord(raw);
 		if (!item || typeof item.id !== "string") return [];
-		if (asRecord(asRecord(item.capabilities)?.supports)?.tool_calls === false) return [];
-		return [{ id: item.id, item, picker: item.model_picker_enabled === true, policy: asRecord(item.policy)?.state }];
-	});
-	const picker = models.filter((model) => model.picker && model.policy !== "disabled").map((model) => model.id);
+		const policy = asRecord(item.policy)?.state;
+		if (policy === "disabled" || asRecord(asRecord(item.capabilities)?.supports)?.tool_calls === false) {
+			denied.add(item.id);
+			return [];
+		}
+		return [{ id: item.id, item, picker: item.model_picker_enabled === true, policy }];
+	}).filter((model) => !denied.has(model.id));
+	const picker = models.filter((model) => model.picker).map((model) => model.id);
+	// Some Individual accounts have enabled policies but no picker flags.
 	const fallback = allowPolicyFallback && picker.length === 0;
 	const availableModelIds = fallback
 		? models.filter((model) => model.policy === "enabled").map((model) => model.id)
@@ -236,7 +276,7 @@ export function readAccountModels(
 	const policyModelIds = models
 		.filter((model) => model.policy === "unconfigured" && knows(model.item) && (model.picker || fallback))
 		.map((model) => model.id);
-	return { availableModelIds, policyModelIds };
+	return { availableModelIds, policyModelIds: [...new Set(policyModelIds)] };
 }
 
 // Turns on the models whose policy the account has not set, as VS Code does when one is picked. Best effort: a
@@ -321,11 +361,11 @@ async function fetchJson(url: string, init: RequestInit): Promise<unknown> {
 	return response.json();
 }
 
-// Retries HTTP 429 within a time budget, waiting `Retry-After` or 0.5, 1, 2 s.
+// Login has a total retry budget. Renewal allows one retry with a bounded wait.
 async function fetchWithRetry(url: string, init: RequestInit, signal: AbortSignal, policy: RetryPolicy) {
-	const budget = policy.maxRetries > 0 && policy.maxElapsedMs > 0 ? AbortSignal.timeout(policy.maxElapsedMs) : undefined;
+	const budget = "maxElapsedMs" in policy ? AbortSignal.timeout(policy.maxElapsedMs) : undefined;
 	const requestSignal = budget ? AbortSignal.any([signal, budget]) : signal;
-	const deadline = budget ? Date.now() + policy.maxElapsedMs : undefined;
+	const deadline = "maxElapsedMs" in policy ? Date.now() + policy.maxElapsedMs : undefined;
 	for (let retry = 0; ; retry++) {
 		const response = await fetch(url, {
 			...init,
@@ -333,13 +373,14 @@ async function fetchWithRetry(url: string, init: RequestInit, signal: AbortSigna
 		});
 		if (response.status !== 429 || retry === policy.maxRetries) return response;
 		const retryAfter = response.headers.get("retry-after");
-		let delay = 500 * 2 ** retry;
+		let delay = "maxDelayMs" in policy ? 1_000 : 500 * 2 ** retry;
 		if (retryAfter) {
-			const seconds = Number.parseFloat(retryAfter);
+			const seconds = Number(retryAfter);
 			delay = Number.isNaN(seconds) ? Date.parse(retryAfter) - Date.now() : seconds * 1_000;
 			if (!Number.isFinite(delay)) return response;
 		}
 		delay = Math.max(0, delay);
+		if ("maxDelayMs" in policy && delay > policy.maxDelayMs) return response;
 		if (deadline !== undefined && delay >= deadline - Date.now()) return response;
 		await response.body?.cancel();
 		await sleep(delay, undefined, { signal: requestSignal });
