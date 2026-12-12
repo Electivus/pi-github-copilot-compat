@@ -563,6 +563,9 @@ function exposedModels(catalog: readonly Model<Api>[], limits: CatalogLimits): M
 				provider: id,
 				name: `${model.name} (WebSocket)`,
 				promptCache: { short: 1800 },
+				compat: model.id === "mai-code-2" || model.id === "mai-code-2-flash"
+					? { ...model.compat, supportsLongCacheRetention: false }
+					: model.compat,
 			});
 		}
 		const window = limits.contextWindows[model.id];
