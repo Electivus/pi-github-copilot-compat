@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.20.2]
+
+### Fixed
+
+- With `PI_CACHE_RETENTION=long`, direct and Fusion requests to `mai-code-2-ws` and `mai-code-2-flash-ws` omit the `prompt_cache_retention` field that Copilot rejected in [#53](https://github.com/Electivus/pi-github-copilot-compat/issues/53). Offline tests in `fusion.test.ts` check that Pi 1.9.1 still sends the session's cache key.
+
+## [0.20.1]
+
+### Fixed
+
+- Switching WebSocket models in one Pi session now opens a new connection when the model ID sent to Copilot changes. The offline test in `websocket.test.ts` checks that switching back opens another connection and consecutive requests to the same model still use `previous_response_id` when eligible.
+
 ## [0.20.0]
 
 ### Added

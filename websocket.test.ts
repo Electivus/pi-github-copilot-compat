@@ -390,6 +390,36 @@ async function startContinued(pending: Promise<Response>, socket: { message(data
 	return pending;
 }
 
+test("a session opens a new socket on each wire model change and continues on the same model", async (t) => {
+	const { sockets } = mockTransport(t);
+	const turns = [
+		["model-a", 1, undefined],
+		["model-a", 1, "resp_1"],
+		["model-b", 2, undefined],
+		["model-b", 2, "resp_3"],
+		["model-a", 3, undefined],
+	] as const;
+	const input: unknown[] = [];
+	for (const [index, [model, connections, previous]] of turns.entries()) {
+		const user = { role: "user", content: `turn ${index + 1}` };
+		input.push(user);
+		const fetch = copilotResponsesWebSocketFetch(base, model, 15_000, 0, "session-switch");
+		const pending = fetch(endpoint, sessionRequest(input));
+		await setImmediate();
+		assert.equal(sockets.length, connections, `connections on turn ${index + 1}`);
+		const socket = sockets[connections - 1];
+		if (!previous) socket.open();
+		const response = previous ? await startContinued(pending, socket) : await pending;
+		const frame = JSON.parse(socket.sent.at(-1) ?? "{}");
+		assert.equal(frame.model, model);
+		assert.equal(frame.previous_response_id, previous);
+		assert.deepEqual(frame.input, previous ? [user] : input);
+		await complete(socket, response, answer(index + 1));
+		input.push(...replayed(index + 1));
+	}
+	assert.deepEqual(sockets.map((socket) => socket.closed), [true, true, false]);
+});
+
 test("a request that changes the transcript, the settings, or follows a response without an ID goes out whole", async (t) => {
 	const { first } = mockTransport(t);
 	const fetch = copilotResponsesWebSocketFetch(base, "wire-model", 15_000, 0, "session-b");
