@@ -1,4 +1,6 @@
-import { excerpt } from "./prompt.ts";
+import type { Message } from "@earendil-works/pi-ai";
+import { escalates, hold, readDrift, type Drift } from "./drift.ts";
+import { excerpt, priorRequests, requestText } from "./prompt.ts";
 
 export const FUSION_MODEL_ID = "fusion";
 
@@ -29,13 +31,15 @@ export type Route = {
 	endpoints?: readonly string[];
 	vision?: boolean;
 	toolCalls?: boolean;
+	drift?: Drift;
 };
 
 export type RoutingRequest = {
 	sessionId: string;
 	origin: string;
 	headers: Record<string, string>;
-	prompt: string;
+	messages: () => readonly Message[];
+	userTurn: boolean;
 	hasImage: boolean;
 	reachable: (route: Route) => boolean;
 	signal?: AbortSignal;
@@ -83,6 +87,15 @@ export function createFusionRouter(tier: FusionTier = "balance"): FusionRouter {
 					if (request.hasImage && !seesImages(session.route)) {
 						return track(sessionId, routeAgain(session.route, request, tier), session);
 					}
+					if (request.userTurn && session.route.drift) {
+						const drift = session.route.drift;
+						const next = { ...drift, turns: drift.turns + 1 };
+						if (next.remaining === 0) {
+							return track(sessionId, checkDrift(session.route, request, tier, next), session);
+						}
+						next.remaining--;
+						session.route = { ...session.route, drift: next };
+					}
 					return session.route;
 				case "compacted":
 					return track(sessionId, routeAgain(session.route, request, tier), session);
@@ -107,6 +120,18 @@ function seesImages(route: Route): boolean {
 	return route.vision ?? route.withImage;
 }
 
+async function checkDrift(previous: Route, request: RoutingRequest, tier: FusionTier, drift: Drift): Promise<Route> {
+	try {
+		const candidate = await requestRoute(request, tier, drift);
+		if (!candidate.drift) return { ...previous, drift: undefined };
+		if (escalates(drift, candidate.drift)) return candidate;
+		return { ...previous, drift: hold(drift, candidate.drift) };
+	} catch (error) {
+		if (request.signal?.aborted) throw error;
+		return { ...previous, drift };
+	}
+}
+
 async function routeAgain(previous: Route, request: RoutingRequest, tier: FusionTier): Promise<Route> {
 	try {
 		return await requestRoute(request, tier);
@@ -116,8 +141,8 @@ async function routeAgain(previous: Route, request: RoutingRequest, tier: Fusion
 	}
 }
 
-async function requestRoute(request: RoutingRequest, tier: FusionTier): Promise<Route> {
-	const route = await select(request, tier);
+async function requestRoute(request: RoutingRequest, tier: FusionTier, drift?: Drift): Promise<Route> {
+	const route = await select(request, tier, drift);
 	if (!request.reachable(route)) {
 		throw new Error(
 			`Copilot Fusion picked ${route.modelId}, which this provider cannot reach. Pick another model for this turn.`,
@@ -126,7 +151,21 @@ async function requestRoute(request: RoutingRequest, tier: FusionTier): Promise<
 	return route;
 }
 
-async function select({ origin, headers, prompt, hasImage, signal }: RoutingRequest, tier: FusionTier): Promise<Route> {
+function routingPrompt(messages: readonly Message[], drift?: Drift): string {
+	const user = messages.findLast((m) => m.role === "user");
+	let prompt = user ? excerpt(requestText(user), PROMPT_LIMIT, "codePoint") : "";
+	if (!drift) return prompt;
+	let remaining = PROMPT_LIMIT - Array.from(prompt).length;
+	for (const text of priorRequests(messages, drift.context)) {
+		if (remaining <= 2) break;
+		const points = Array.from(text).slice(2 - remaining);
+		prompt = points.join("") + "\n\n" + prompt;
+		remaining -= points.length + 2;
+	}
+	return prompt;
+}
+
+async function select({ origin, headers, messages, hasImage, signal }: RoutingRequest, tier: FusionTier, drift?: Drift): Promise<Route> {
 	const url = URL.parse("/auto", origin);
 	if (url?.protocol !== "https:") throw new Error("Fusion routing requires an HTTPS origin");
 	const timeout = AbortSignal.timeout(TIMEOUT_MS);
@@ -136,7 +175,13 @@ async function select({ origin, headers, prompt, hasImage, signal }: RoutingRequ
 			method: "POST",
 			headers: { ...headers, "Content-Type": "application/json", "X-GitHub-Api-Version": "2026-09-21" },
 			body: JSON.stringify({
-				prompt: excerpt(prompt, PROMPT_LIMIT, "codePoint"),
+				prompt: routingPrompt(messages(), drift),
+				multi_turn: drift && {
+					routing_intent: "drift_check",
+					turns_since_anchor: drift.turns,
+					current_skip_window: drift.window,
+					anchor_cap_vector: drift.anchor,
+				},
 				tier,
 				fusion: true,
 				...(hasImage ? { has_image: true } : {}),
@@ -175,6 +220,7 @@ function parseRoute(body: unknown, withImage: boolean): Route | undefined {
 		modelId,
 		sessionToken,
 		expiresAt: expiresAt * 1_000,
+		drift: readDrift(body),
 		withImage,
 		...(Array.isArray(endpoints) ? { endpoints: endpoints.filter((item) => typeof item === "string") } : {}),
 		...(typeof supports.vision === "boolean" ? { vision: supports.vision } : {}),

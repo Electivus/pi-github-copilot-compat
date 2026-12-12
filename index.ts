@@ -30,7 +30,6 @@ import { DECISION_MODEL, registerAutoEffort, type AutoEffort } from "./effort.ts
 import { createFusionRouter, FUSION_EFFORTS, type FusionEffort, type FusionRouter, type Route } from "./fusion.ts";
 import { COPILOT_HEADERS, dynamicHeaders, hasImages } from "./identity.ts";
 import { withinBodyLimit } from "./images.ts";
-import { requestText } from "./prompt.ts";
 import {
 	type CopilotQuota,
 	formatStatus,
@@ -525,12 +524,18 @@ function fusionModel(
 			if (!auth.apiKey) throw new Error("Copilot Fusion requires a Copilot token");
 			const reachable = provider.fusionModels();
 			if (reachable.size === 0) throw new Error(NO_FUSION_MODEL);
-			const lastUser = request.messages.findLast((message) => message.role === "user");
+			const routeMessages = () => {
+				if (request.reason !== "user") return request.messages;
+				// Pi's chat conversion presents extension messages and shell output as user text.
+				const users = ctx.sessionManager.buildSessionProjection?.().messages.filter((m) => m.role === "user");
+				return users?.length ? users : request.messages;
+			};
 			const chosen = await fusion.route({
 				sessionId,
 				origin: auth.baseUrl ?? sample.baseUrl,
 				headers: { ...auth.headers, Authorization: `Bearer ${auth.apiKey}` },
-				prompt: lastUser ? requestText(lastUser) : "",
+				messages: routeMessages,
+				userTurn: request.reason === "user",
 				// Every image in the context goes with the request, as the Copilot-Vision-Request header counts them.
 				hasImage: hasImages(request.messages),
 				reachable: (route) => provider.fusionModel(route) !== undefined,

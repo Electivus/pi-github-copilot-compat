@@ -780,6 +780,117 @@ test("the second request of a session sends back the first reply's reasoning", a
 	);
 });
 
+const baseline = { code_gen: 0.2, debugging: 0.2, reasoning: 0.2, tool_use: 0.2 };
+const policy = {
+	enabled: true, initial_skip: 2, anchor_skip: 0, max_skip: 32,
+	backoff_coefficient: 2, context_window: 5, escalate_threshold: 2, sigma: baseline,
+};
+function card(token: string, model = claude, scores: unknown = baseline, config: unknown = policy) {
+	return Response.json({
+		selected_model: { id: model }, session_token: token, expires_at: (Date.now() + day) / 1000,
+		multi_turn_mode: "model_cards", multi_turn: config, hydra_scores: scores,
+	});
+}
+
+for (const effort of ["fusion", "fusion-high"]) {
+	test(`${effort} checks stable scores on the policy schedule without replacing the route`, async (t) => {
+		const { route, routing, answers, ask, runs } = await harness(t, { effort });
+		const context: Context = { messages: [] };
+		const checks: number[] = [];
+		answers.push(() => card("first"), ...Array.from({ length: 7 }, () => () => card("unused", opus)));
+		for (let n = 1; n <= 110; n++) {
+			context.messages.push({ role: "user", content: n === 2 ? "continue" : `Task ${n}`, timestamp: n });
+			const choice = await route(context, "stable");
+			assert.equal(choice.model.id, claude);
+			if (routing.length > checks.length) checks.push(n);
+			if (n === 1) {
+				for (const reason of ["continuation", "retry", "direct"] as const) {
+					await route(context, "stable", { reason });
+				}
+				assert.equal(routing.length, 1);
+			}
+		}
+		assert.deepEqual(checks, [1, 2, 5, 10, 19, 36, 69, 102]);
+		assert.deepEqual(routing[3].body, {
+			prompt: "Task 5\n\nTask 6\n\nTask 7\n\nTask 8\n\nTask 9\n\nTask 10",
+			tier: effort === "fusion" ? "balance" : "intelligence", fusion: true,
+			multi_turn: { routing_intent: "drift_check", turns_since_anchor: 9, current_skip_window: 8, anchor_cap_vector: baseline },
+		});
+		await ask(context, "stable", { reason: "continuation" });
+		assert.deepEqual(runs(), [[claude, "first"]]);
+	});
+
+	test(`${effort} combines increases, accepts the new route immediately and starts over`, async (t) => {
+		const { ask, routing, answers, runs } = await harness(t, { effort });
+		const higher = { ...baseline, reasoning: 0.5, debugging: 0.5, tool_use: 0 };
+		answers.push(() => card("a"), () => card("b", opus, { ...baseline, reasoning: 0.51 }),
+			() => card("c", opus, higher), () => card("d"), () => card("e"));
+		const checks: number[] = [];
+		for (let n = 1; n <= 9; n++) {
+			await ask(userAsks(n < 3 ? "Explain the API" : "Diagnose the race"), "rise");
+			if (routing.length > checks.length) checks.push(n);
+		}
+		assert.deepEqual(checks, [1, 2, 5, 6, 9]);
+		assert.deepEqual(runs(), [...Array(4).fill([claude, "a"]), ...Array(5).fill([opus, "c"])]);
+	});
+}
+
+test("a drift check uses the current request first, respects session boundaries and recovers from failures", async (t) => {
+	const { route, ask, routing, answers, runs } = await harness(t);
+	const config = { ...policy, anchor_skip: 1, context_window: 1 };
+	answers.push(() => card("a", claude, baseline, config), () => card("b", opus),
+		() => new Response("", { status: 503 }), () => card("changed", opus, { ...baseline, tool_use: 0.95 }),
+		() => card("same", claude, { ...baseline, code_gen: 0.9 }));
+	await route(userAsks("One"), "a");
+	await route(userAsks("Other session"), "b");
+	await route(userAsks("Two"), "a");
+	assert.equal(routing.length, 2);
+	const long = "x".repeat(1_990) + "😀";
+	const context: Context = { messages: ["excluded", "prior", long].map((content) => ({ role: "user", content, timestamp: 1 })) };
+	await ask(context, "a");
+	assert.deepEqual(routing[2].body, {
+		prompt: "prior\n\n" + long, tier: "balance", fusion: true,
+		multi_turn: { routing_intent: "drift_check", turns_since_anchor: 2, current_skip_window: 2, anchor_cap_vector: baseline },
+	});
+	await ask(userAsks("Next"), "b");
+	await ask(userAsks("Try again"), "a");
+	assert.deepEqual(runs(), [[claude, "a"], [opus, "changed"], [claude, "same"]]);
+});
+
+test("a cancelled drift check leaves the anchor intact and an unreachable pick cannot replace it", async (t) => {
+	const { ask, route, answers, runs, routing } = await harness(t);
+	const start = Promise.withResolvers<void>();
+	const cancel = new AbortController();
+	answers.push(() => card("first"), async () => {
+		start.resolve();
+		return new Promise<Response>(() => {});
+	}, () => card("bad", "not-in-catalog", { ...baseline, reasoning: 1 }));
+	await route(userAsks("Initial"), "abort");
+	const pending = route(userAsks("Check"), "abort", { signal: cancel.signal });
+	await start.promise;
+	cancel.abort();
+	await assert.rejects(pending, { name: "AbortError" });
+	await ask(userAsks("Try next"), "abort");
+	assert.equal(routing.length, 3);
+	assert.deepEqual(runs(), [[claude, "first"]]);
+});
+
+test("incomplete or disabled model cards keep session routing and cannot replace a valid anchor", async (t) => {
+	const { ask, route, routing, answers, runs } = await harness(t);
+	for (const config of [null, { ...policy, enabled: false }, { ...policy, context_window: -1 },
+		{ ...policy, max_skip: 1 }, { ...policy, initial_skip: 0.5 }, { ...policy, sigma: { ...baseline, reasoning: 0 } }]) {
+		const key = String(routing.length);
+		answers.push(() => card("first", claude, baseline, config));
+		await route(userAsks("One"), key);
+		await route(userAsks("Two"), key);
+		assert.equal(routing.length, Number(key) + 1);
+	}
+	answers.push(() => card("keep"), () => card("ignore", opus, { ...baseline, reasoning: 1.2 }));
+	for (let n = 0; n < 6; n++) await ask(userAsks("Again"), "partial");
+	assert.deepEqual(runs(), Array(6).fill([claude, "keep"]));
+	assert.equal(routing.length, 8);
+});
+
 test("the routing prompt is the last user message's text, capped at 2,000 characters, with has_image", async (t) => {
 	const { route, routing, answers } = await harness(t);
 	const long = `${"a".repeat(1_999)}😀${"b".repeat(100)}`;
