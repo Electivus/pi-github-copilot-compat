@@ -545,6 +545,63 @@ test("a question after a long expansion reaches both Fusion and Decisions withou
 	}
 });
 
+test("context is opt-in, limited to the four previous user turns and independent of the Fusion window", async (t) => {
+	for (const modelId of [claude, "fusion", "fusion-high"]) {
+		await t.test(modelId, async (t) => {
+			const { session, prompt, requests, answers, routes } = await sessionFixture(t, {
+				modelId, args: ["--copilot-effort-context"],
+			});
+			for (const text of ["Omit this", "One", "Two", "Three", "Design the cache"]) await prompt(text);
+			await session.sendCustomMessage({ customType: "fixture", content: "not a user request", display: false });
+			assert.equal(requests.length, 0);
+			await prompt("/copilot-effort auto");
+			answers.push(() => decision(2));
+			await prompt("Implement that now");
+			await prompt("Continue");
+			assert.deepEqual(requests.map((r) => JSON.parse(r)), [
+				{ request: "Implement that now", previousRequests: ["One", "Two", "Three", "Design the cache"] },
+			]);
+			assert.equal(routes.length, modelId === claude ? 0 : 1);
+		});
+	}
+});
+
+test("effort context gives the current prompt priority and never cuts a surrogate pair", async (t) => {
+	const { prompt, requests, answers } = await sessionFixture(t, { args: ["--copilot-auto-effort", "--copilot-effort-context"] });
+	answers.push(() => decision(1), () => decision(0), () => decision(1));
+	await prompt("earlier 🔍x");
+	await prompt("a".repeat(3998));
+	await prompt("b".repeat(4001));
+	assert.deepEqual(JSON.parse(requests[1]), { request: "a".repeat(3998), previousRequests: ["x"] });
+	assert.deepEqual(JSON.parse(requests[2]), { request: "b".repeat(4000) });
+});
+
+test("a queued request sees the earlier prompt once even when the first request retries", async (t) => {
+	for (const modelId of [claude, "fusion-high"]) {
+		await t.test(modelId, async (t) => {
+			const { session, prompt, requests, answers, sent } = await sessionFixture(t, {
+				modelId, args: ["--copilot-auto-effort", "--copilot-effort-context"], retry: true,
+			});
+			const started = Promise.withResolvers<void>();
+			const reply = Promise.withResolvers<Response>();
+			answers.push(() => {
+				started.resolve();
+				return reply.promise;
+			}, () => decision(2));
+			const first = prompt("Describe the queue");
+			await started.promise;
+			await session.followUp("Now fix that");
+			reply.resolve(decision(0));
+			await first;
+			assert.deepEqual(requests.map((r) => JSON.parse(r)), [
+				{ request: "Describe the queue" },
+				{ request: "Now fix that", previousRequests: ["Describe the queue"] },
+			]);
+			assert.deepEqual(sent, ["low", "low", "high"]);
+		});
+	}
+});
+
 test("the classifier sees only the bounded current text, never previous messages", async (t) => {
 	const { prompt, requests, answers, sent } = await sessionFixture(t);
 	await prompt("earlier user data");
