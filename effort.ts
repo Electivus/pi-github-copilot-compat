@@ -9,6 +9,7 @@ export const DECISION_MODEL = "gpt-6-luna-decisions";
 const FLAG = "copilot-auto-effort";
 const STATUS = "copilot-effort";
 const CONTEXT_FLAG = "copilot-effort-context";
+const EARLY_FLAG = "copilot-fusion-early";
 const TEXT_LIMIT = 4_000;
 const LEVELS = ["low", "medium", "high"] as const;
 type Level = (typeof LEVELS)[number];
@@ -218,6 +219,10 @@ export function registerAutoEffort(
 		const model = ctx.modelRegistry.find(provider.id, modelId);
 		reply(model !== undefined && ineligibleReason(model, ctx) === undefined);
 	});
+	pi.registerFlag(EARLY_FLAG, {
+		type: "boolean",
+		description: "Let a sharp rise in automatic effort trigger an early Fusion model check",
+	});
 	pi.registerFlag(CONTEXT_FLAG, {
 		type: "boolean",
 		description: "Include up to four earlier user requests in automatic Copilot effort decisions",
@@ -311,40 +316,60 @@ export function registerAutoEffort(
 		return ctx.sessionManager.buildSessionProjection?.().messages.filter((m) => m.role === "user") ?? [];
 	}
 
-	async function choose(model: Target, message: UserMessage, ctx: ExtensionContext, signal?: AbortSignal, history?: UserMessage[]) {
+	function userDecision(message: UserMessage, ctx: ExtensionContext, signal?: AbortSignal, history?: UserMessage[]) {
 		const state = active(ctx);
-		if (!state || fixed(model, ctx) || signal?.aborted) return undefined;
-		const allowed = levels(model);
-		if (allowed.length < 2) return undefined;
-		const previous = state.previous?.model === model.id && allowed.includes(state.previous.level)
-			? state.previous.level : undefined;
-		const text = requestText(message).trim();
-		if (!text || (text.length < 64 && confirmations.has(text.toLowerCase().replace(/[.?! ]+$/u, "")))) {
-			if (previous) state.work = { model, level: previous, rounds: 0, failures: 0 };
-			return previous;
-		}
+		if (!state || signal?.aborted) return;
 		const before = pi.getThinkingLevel();
-		const cancel = state.controller.signal;
-		const input = decisionInput(text, history ?? earlierUsers(ctx));
-		const score = await classify(ctx, provider.id, input, signal ? AbortSignal.any([cancel, signal]) : cancel);
-		if (before !== pi.getThinkingLevel()) return undefined;
-		if (state !== active(ctx) || signal?.aborted || fixed(model, ctx)) return undefined;
-		const current = levels(model);
-		if (current.length < 2) return undefined;
-		const level = score === undefined ? undefined : effortForScore(score, current, previous);
-		const chosen = level ?? (previous && current.includes(previous) ? previous : undefined);
-		const lastLevel = state.previous?.level;
-		if (chosen) {
-			state.previous = { model: model.id, level: chosen };
-			state.work = { model, level: chosen, rounds: 0, failures: 0 };
-		}
-		let decision = `${chosen ?? "default"} (fallback)`;
-		if (level) {
-			decision = level;
-			if (lastLevel) decision = lastLevel === level ? `${level} (kept)` : `${lastLevel} → ${level}`;
-		}
-		show(ctx, `Copilot effort: auto · ${decision}`);
-		return chosen;
+		const text = requestText(message).trim();
+		const keep = !text || (text.length < 64 && confirmations.has(text.toLowerCase().replace(/[.?! ]+$/u, "")));
+		const current = (model: Target) => state === active(ctx) && before === pi.getThinkingLevel() &&
+			!signal?.aborted && !fixed(model, ctx) && (ctx.model?.api !== "pi-virtual" || !fixed(ctx.model, ctx));
+
+		// An early check and the final model share one score, including a failed decision.
+		let pending: Promise<number | undefined> | undefined;
+		const score = () => {
+			if (pending) return pending;
+			const cancel = state.controller.signal;
+			const input = decisionInput(text, history ?? earlierUsers(ctx));
+			pending = classify(ctx, provider.id, input, signal ? AbortSignal.any([cancel, signal]) : cancel);
+			return pending;
+		};
+
+		const checkEarly = async (model: Target) => {
+			if (!current(model) || state.previous?.model !== model.id || levels(model).length < 2) return false;
+			const result = await score();
+			return typeof result === "number" && result >= 1.75 && result <= 2 && current(model);
+		};
+		const choose = async (model: Target) => {
+			if (!current(model)) return undefined;
+			const allowed = levels(model);
+			if (allowed.length < 2) return undefined;
+			const previous = state.previous?.model === model.id && allowed.includes(state.previous.level)
+				? state.previous.level : undefined;
+			if (keep) {
+				if (previous) state.work = { model, level: previous, rounds: 0, failures: 0 };
+				return previous;
+			}
+			const result = await score();
+			if (!current(model)) return undefined;
+			const supported = levels(model);
+			if (supported.length < 2) return undefined;
+			const level = result === undefined ? undefined : effortForScore(result, supported, previous);
+			const chosen = level ?? (previous && supported.includes(previous) ? previous : undefined);
+			const lastLevel = state.previous?.level;
+			if (chosen) {
+				state.previous = { model: model.id, level: chosen };
+				state.work = { model, level: chosen, rounds: 0, failures: 0 };
+			}
+			let decision = `${chosen ?? "default"} (fallback)`;
+			if (level) {
+				decision = level;
+				if (lastLevel) decision = lastLevel === level ? `${level} (kept)` : `${lastLevel} → ${level}`;
+			}
+			show(ctx, `Copilot effort: auto · ${decision}`);
+			return chosen;
+		};
+		return { choose, checkEarly: !keep && state.previous?.level === "low" ? checkEarly : undefined };
 	}
 
 	return {
@@ -384,27 +409,31 @@ export function registerAutoEffort(
 			if (!state) return;
 			state.work = undefined;
 			if (!model || model.api === "pi-virtual") return;
-			const level = await choose(model, message, ctx, ctx.signal);
+			const level = await userDecision(message, ctx, ctx.signal)?.choose(model);
 			if (!level || state !== active(ctx)) return;
 			const original = state.temporary?.original ?? pi.getThinkingLevel();
 			state.temporary = { original, applied: level };
 			setLevel(level);
 		},
-		// Fusion can only check a physical model after /auto has chosen it.
-		async routed(model: Target, request: RouteRequest, ctx: ExtensionContext) {
-			if (!active(ctx) || fixed(request.model, ctx) || request.reason === "direct") return undefined;
-			const pinned = fixed(model, ctx);
-			if (pinned) return pinned;
-			if (request.reason !== "user") {
-				const work = active(ctx)?.work;
-				if (request.reason === "continuation" && work?.model.id === model.id) return work.level;
-				const prior = request.failed ?? request.previous;
-				return prior?.model.provider === model.provider && prior.model.id === model.id ? prior.thinkingLevel : undefined;
-			}
-			// Direct message_end precedes persistence. The routed request is already in the projection.
-			const history = earlierUsers(ctx);
-			const user = history.pop() ?? request.messages.findLast((message) => message.role === "user");
-			return user && choose(model, user, ctx, request.signal, history);
+		forRoute(request: RouteRequest, ctx: ExtensionContext) {
+			const state = active(ctx);
+			if (!state || fixed(request.model, ctx) || request.reason === "direct") return;
+			// Direct message_end precedes persistence. A routed user message is already in the projection.
+			const history = request.reason === "user" ? earlierUsers(ctx) : [];
+			const user = request.reason === "user" && (history.pop() ?? request.messages.findLast((m) => m.role === "user"));
+			const decision = user ? userDecision(user, ctx, request.signal, history) : undefined;
+			return {
+				checkEarly: pi.getFlag(EARLY_FLAG) === true ? decision?.checkEarly : undefined,
+				level(model: Target) {
+					if (state !== active(ctx) || fixed(request.model, ctx)) return undefined;
+					const pinned = fixed(model, ctx);
+					if (pinned) return pinned;
+					if (request.reason === "user") return decision?.choose(model);
+					if (request.reason === "continuation" && state.work?.model.id === model.id) return state.work.level;
+					const prior = request.failed ?? request.previous;
+					return prior?.model.provider === model.provider && prior.model.id === model.id ? prior.thinkingLevel : undefined;
+				},
+			};
 		},
 	};
 }
