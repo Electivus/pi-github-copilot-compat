@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.19.0]
+
+### Added
+
+- The Copilot footer restores reported AIU costs when Pi resumes a session. Offline tests cover duplicate responses, missing totals and forks, which start with their own costs.
+
 ## [0.18.2]
 
 ### Changed
