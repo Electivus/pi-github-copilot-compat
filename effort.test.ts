@@ -283,6 +283,23 @@ test("a Pi session opts in, dispatches and records the chosen level, and restore
 	assert.equal(requests.length, 1);
 });
 
+test("a Pi session can opt in to automatic effort immediately after reload", async (t) => {
+	for (const args of [undefined, ["--thinking", "high"]]) {
+		await t.test(args ? "explicit thinking" : "default thinking", async (t) => {
+			const { session, prompt, answers, requests, queryAutoEffort, sent } = await sessionFixture(t, { args });
+			await prompt("First");
+			await session.reload();
+			assert.equal(queryAutoEffort(), false);
+			await prompt("/copilot-effort auto");
+			assert.equal(queryAutoEffort(), true);
+			answers.push(() => decision(1));
+			await prompt("Second");
+			assert.deepEqual(requests, [JSON.stringify({ request: "Second" })]);
+			assert.deepEqual(sent, ["high", "medium"]);
+		});
+	}
+});
+
 test("a manual change, even while a decision is pending, wins and disarms auto", async (t) => {
 	const { session, prompt, queryAutoEffort, requests, answers, sent } = await sessionFixture(t);
 	await prompt("/copilot-effort auto");
