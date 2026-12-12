@@ -11,7 +11,7 @@ import {
 } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import extension, { createCopilotCompatProvider, QUOTA_STATUS_KEY } from "./index.ts";
-import { formatQuota, formatStatus, hintForStatus, nanoAiuFromStreamEvent, quotaFromHeaders, quotaFromStreamEvent, withHint } from "./quota.ts";
+import { formatQuota, formatStatus, hintForStatus, nanoAiuFromStreamEvent, quotaFromHeaders, quotaFromStreamEvent, SessionSpend, USAGE_ENTRY, withHint } from "./quota.ts";
 
 const claude = "claude-sonnet-4.6";
 const catalogHost = "api.business.githubcopilot.test";
@@ -145,7 +145,7 @@ test("the footer shows the allowance of this provider's replies and clears on an
 	const ctx = (provider: string) => ({
 		hasUI: true,
 		model: { provider },
-		sessionManager: { getSessionId: () => "session" },
+		sessionManager: { getSessionId: () => "session", getEntries: () => [] },
 		ui: {
 			theme: { fg: (color: string, text: string) => `${color}:${text}` },
 			setStatus(key: string, text: string | undefined) {
@@ -173,9 +173,9 @@ test("the footer shows the allowance of this provider's replies and clears on an
 });
 
 // The frame Copilot sent on 2026-12-11 to a Copilot Business account billed by token, trimmed to the fields read here.
-const businessFrame = (totalNanoAiu: number) => ({
+const businessFrame = (totalNanoAiu: number, id = "resp_fake") => ({
 	type: "response.completed",
-	response: { id: "resp_fake", status: "completed" },
+	response: { id, status: "completed" },
 	copilot_quota_snapshots: {
 		premium_interactions: {
 			entitlement: "-1",
@@ -198,7 +198,11 @@ test("an account without a fixed allowance sees what each session's replies cost
 	assert.equal(formatStatus(undefined, 0), undefined);
 
 	const handlers = new Map<string, (event: unknown, ctx: unknown) => void>();
+	const entries: unknown[] = [];
 	const pi = {
+		appendEntry(customType: string, data: unknown) {
+			entries.push({ type: "custom", customType, data });
+		},
 		registerProvider() {},
 		registerVirtualModel() {},
 		on(name: string, handler: (event: unknown, ctx: unknown) => void) {
@@ -210,14 +214,14 @@ test("an account without a fixed allowance sees what each session's replies cost
 	const ctx = (session: string) => ({
 		hasUI: true,
 		model: { provider: "github-copilot-compat" },
-		sessionManager: { getSessionId: () => session },
+		sessionManager: { getSessionId: () => session, getEntries: () => entries },
 		ui: { theme: { fg: (_color: string, text: string) => text }, setStatus: (_key: string, text?: string) => statuses.push(text) },
 	});
 	const reply = (data: unknown, session: string) =>
-		handlers.get("provider_stream_event")?.({ provider: "github-copilot-compat", data }, ctx(session));
+		handlers.get("provider_stream_event")?.({ provider: "github-copilot-compat", api: "openai-responses", data }, ctx(session));
 	reply(businessFrame(22_225_000), "a");
-	reply(businessFrame(1_500_000_000), "a");
-	reply({ choices: [], usage: {}, copilot_usage: { total_nano_aiu: 3_000_000 } }, "b");
+	reply(businessFrame(1_500_000_000, "resp_second"), "a");
+	reply({ id: "chat_id", choices: [], usage: {}, copilot_usage: { total_nano_aiu: 3_000_000 } }, "b");
 	reply({ type: "response.output_text.delta", delta: "ok" }, "a");
 	// Switching back to a session shows its own total before its next reply.
 	handlers.get("session_start")?.({ type: "session_start", reason: "resume" }, ctx("a"));
@@ -243,9 +247,135 @@ test("a session without a reported allowance or cost clears the line", () => {
 	const ctx = {
 		hasUI: true,
 		model: { provider: "github-copilot-compat" },
-		sessionManager: { getSessionId: () => "new" },
+		sessionManager: { getSessionId: () => "new", getEntries: () => [] },
 		ui: { theme: { fg: (_color: string, text: string) => text }, setStatus: (_key: string, text?: string) => statuses.push(text) },
 	};
 	handlers.get("session_start")?.({ type: "session_start", reason: "new" }, ctx);
 	assert.deepEqual(statuses, [undefined]);
+});
+
+const provider = "github-copilot-compat";
+const chatApi = "openai-completions";
+const wsApi = "openai-responses";
+
+function usageHarness(entries: unknown[], failWrite = false) {
+	const handlers = new Map<string, (event: unknown, ctx: unknown) => void>();
+	extension({
+		registerProvider() {},
+		registerVirtualModel() {},
+		on(name: string, handler: (event: unknown, ctx: unknown) => void) {
+			handlers.set(name, handler);
+		},
+		appendEntry(customType: string, data: unknown) {
+			if (failWrite) throw new Error("disk full");
+			entries.push({ type: "custom", customType, data });
+		},
+	} as unknown as ExtensionAPI);
+	const statuses: (string | undefined)[] = [];
+	const ctx = {
+		model: { provider },
+		hasUI: true,
+		sessionManager: { getSessionId: () => "parent-session", getEntries: () => entries },
+		ui: { theme: { fg: (_color: string, text: string) => text }, setStatus: (_key: string, text?: string) => statuses.push(text) },
+	};
+	function emit(name: string, event: unknown) {
+		const handler = handlers.get(name);
+		assert.ok(handler, name);
+		handler(event, ctx);
+	}
+	return {
+		ctx, statuses, emit,
+		end(api: string, responseId?: string, stopReason = "stop") {
+			emit("message_end", { message: { role: "assistant", provider, api, responseId, stopReason } });
+		},
+	};
+}
+
+test("headless replies survive restart, tree navigation and compaction without counting replays or a fork's parent", () => {
+	const entries: unknown[] = [];
+	const first = usageHarness(entries);
+	first.ctx.hasUI = false;
+	const id = "same_response_id";
+	const chat = { provider, api: chatApi, data: { id, copilot_usage: { total_nano_aiu: 500_000_000 } } };
+	const ws = { provider, api: wsApi, data: businessFrame(250_000_000, id) };
+	first.emit("provider_stream_event", { ...chat, provider: "another-provider" });
+	assert.equal(entries.length, 0);
+	first.emit("provider_stream_event", chat);
+	first.emit("provider_stream_event", chat);
+	first.end(chatApi, id, "toolUse");
+	first.emit("provider_stream_event", ws);
+	first.end(wsApi, id);
+	assert.equal(entries.length, 2);
+	assert.deepEqual(first.statuses, []);
+	assert.doesNotMatch(JSON.stringify(entries), /same_response_id|parent-session|premium_interactions/);
+	entries.push(entries[0], { type: "compaction" });
+	const resumed = usageHarness(entries);
+	resumed.emit("session_start", { reason: "resume" });
+	assert.equal(resumed.statuses.at(-1), "0.75 AIU this session");
+	resumed.emit("provider_stream_event", chat);
+	resumed.end(chatApi, id);
+	assert.equal(entries.length, 4);
+	resumed.emit("model_select", { model: { provider: "another-provider" } });
+	assert.equal(resumed.statuses.at(-1), undefined);
+	resumed.emit("model_select", { model: { provider } });
+	assert.equal(resumed.statuses.at(-1), "0.75 AIU this session");
+	resumed.ctx.sessionManager.getSessionId = () => "child-session";
+	resumed.emit("session_start", { reason: "fork" });
+	assert.equal(resumed.statuses.at(-1), undefined);
+	resumed.emit("provider_stream_event", chat);
+	assert.equal(resumed.statuses.at(-1), "0.50 AIU this session");
+	assert.equal(entries.length, 5);
+	assert.equal(new SessionSpend("parent-session", entries).total, 750_000_000);
+});
+
+test("missing usage marks the saved subtotal once, while zero cost, errors and cancellation do not", () => {
+	const entries: unknown[] = [];
+	const first = usageHarness(entries);
+	first.end(chatApi, undefined, "error");
+	first.end(wsApi, undefined, "aborted");
+	first.emit("message_end", { message: { role: "assistant", provider: "other" } });
+	first.emit("message_end", { message: { role: "user" } });
+	assert.equal(entries.length, 0);
+	const data = { id: "free", copilot_usage: { total_nano_aiu: 0 } };
+	first.emit("provider_stream_event", { provider, api: chatApi, data });
+	first.end(chatApi, "free");
+	assert.equal(entries.length, 1);
+	assert.equal(first.statuses.at(-1), undefined);
+	first.end(chatApi, "unreported");
+	first.end(chatApi);
+	assert.equal(entries.length, 2);
+	assert.equal(first.statuses.at(-1), "Copilot session cost unavailable");
+	const resumed = usageHarness(entries);
+	resumed.emit("session_start", { reason: "resume" });
+	assert.equal(resumed.statuses.at(-1), "Copilot session cost unavailable");
+	resumed.emit("provider_stream_event", { provider, api: wsApi, data: businessFrame(123_000_000) });
+	assert.match(resumed.statuses.at(-1)!, /0\.12 AIU this session \(partial\)$/);
+	assert.equal(entries.length, 3);
+});
+
+test("ambiguous replies and corrupt entries cannot inflate a saved total", () => {
+	const saved = new SessionSpend("s", []);
+	const entry = saved.observe(chatApi, { id: "a" }, 7);
+	assert.ok(entry && "call" in entry);
+	const custom = (data: unknown) => ({ type: "custom", customType: USAGE_ENTRY, data });
+	for (const invalid of [{ nano: -1 }, { nano: 1.2 }, { nano: Number.MAX_SAFE_INTEGER + 1 }, { call: "bad" }]) {
+		const replay = new SessionSpend("s", [custom({ ...entry, ...invalid })]);
+		assert.equal(replay.total, 0);
+		assert.equal(replay.partial, true);
+	}
+	const replay = new SessionSpend("s", [custom(entry), custom({ ...entry, nano: 42 })]);
+	assert.equal(replay.total, 7);
+	assert.equal(replay.partial, true);
+	assert.deepEqual(saved.observe(chatApi, { id: "a" }, 9), { scope: entry.scope, partial: true });
+	assert.equal(saved.total, 7);
+	const anonymous = new SessionSpend("s", []);
+	assert.deepEqual(anonymous.observe(wsApi, { response: {} }, 7), { scope: entry.scope, partial: true });
+	assert.equal(anonymous.total, 0);
+});
+
+test("a session write error leaves the live subtotal available and does not interrupt a reply", () => {
+	const harness = usageHarness([], true);
+	harness.emit("provider_stream_event", { provider, api: wsApi, data: businessFrame(130_000_000) });
+	harness.end(wsApi, "resp_fake");
+	assert.match(harness.statuses.at(-1)!, /0\.13 AIU this session \(partial\)$/);
 });

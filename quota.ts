@@ -1,5 +1,7 @@
 // Copilot's request allowance, as it reports it on each reply, and hints for the HTTP statuses that need the user.
 
+import { createHash } from "node:crypto";
+
 export type CopilotQuota = {
 	kind: "premium_models" | "premium_interactions" | "chat";
 	// Requests in the allowance, or -1 when it has no limit.
@@ -102,10 +104,86 @@ export function nanoAiuFromStreamEvent(data: unknown): number | undefined {
 	return typeof total === "number" && Number.isSafeInteger(total) && total >= 0 ? total : undefined;
 }
 
+export const USAGE_ENTRY = "github-copilot-compat/usage-v1";
+export type UsageEntry = { scope: string; call: string; nano: number } | { scope: string; partial: true };
+
+function digest(value: string): string {
+	return createHash("sha256").update(value).digest("hex");
+}
+
+// Count the whole Pi session, including other branches of its tree. A fork may copy the entries
+// but gets a different session ID, so the parent's charges stay with the parent.
+export class SessionSpend {
+	readonly sessionId: string;
+	private readonly scope: string;
+	private readonly charges = new Map<string, number>();
+	private sum = 0n;
+	partial = false;
+
+	constructor(sessionId: string, entries: readonly unknown[]) {
+		this.sessionId = sessionId;
+		this.scope = digest(sessionId);
+		for (const entry of entries) {
+			const item = record(entry);
+			if (item?.type !== "custom" || item.customType !== USAGE_ENTRY) continue;
+			const data = record(item.data);
+			if (data?.scope !== this.scope) continue;
+			if (data.partial === true) {
+				this.partial = true;
+				continue;
+			}
+			const { call, nano } = data;
+			if (typeof call !== "string" || !/^[0-9a-f]{64}$/.test(call) ||
+				typeof nano !== "number" || !Number.isSafeInteger(nano) || nano < 0) {
+				this.partial = true;
+				continue;
+			}
+			this.add(call, nano);
+		}
+	}
+
+	get total(): number {
+		return Number(this.sum);
+	}
+
+	// Pi can also report the response ID on the final assistant message. Use it to notice a
+	// completed reply for which Copilot supplied no usable charge.
+	finish(api: string, responseId: string | undefined): UsageEntry | undefined {
+		if (responseId && this.charges.has(this.key(api, responseId))) return undefined;
+		return this.incomplete();
+	}
+
+	observe(api: string, data: unknown, nano: number): UsageEntry | undefined {
+		const event = record(data);
+		const id = record(event?.response)?.id ?? event?.id;
+		if (typeof id !== "string" || !id) return this.incomplete();
+		return this.add(this.key(api, id), nano);
+	}
+
+	private key(api: string, id: string): string {
+		return digest(JSON.stringify([this.scope, api, id]));
+	}
+
+	private add(call: string, nano: number): UsageEntry | undefined {
+		const previous = this.charges.get(call);
+		if (previous !== undefined) return previous === nano ? undefined : this.incomplete();
+		this.charges.set(call, nano);
+		this.sum += BigInt(nano);
+		return { scope: this.scope, call, nano };
+	}
+
+	private incomplete(): UsageEntry | undefined {
+		if (this.partial) return undefined;
+		this.partial = true;
+		return { scope: this.scope, partial: true };
+	}
+}
+
 // The footer line: the allowance when Copilot reported one, then what this session's replies cost.
-export function formatStatus(quota: CopilotQuota | undefined, sessionNanoAiu: number): string | undefined {
+export function formatStatus(quota: CopilotQuota | undefined, sessionNanoAiu: number, partial = false): string | undefined {
 	const parts = quota ? [formatQuota(quota)] : [];
-	if (sessionNanoAiu > 0) parts.push(`${formatAiu(sessionNanoAiu)} AIU this session`);
+	if (sessionNanoAiu > 0) parts.push(`${formatAiu(sessionNanoAiu)} AIU this session${partial ? " (partial)" : ""}`);
+	else if (partial) parts.push("Copilot session cost unavailable");
 	return parts.length > 0 ? parts.join(" · ") : undefined;
 }
 

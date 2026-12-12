@@ -300,6 +300,7 @@ test("the extension registers the provider, a fusion virtual model and its handl
 	assert.equal(fusion.maxTokens, Math.min(...webSocket.map(({ maxTokens }) => maxTokens)));
 	assert.deepEqual(handlers.map(({ event }) => event).sort(), [
 		"after_provider_response",
+		"message_end",
 		"model_select",
 		"provider_stream_event",
 		"session_compact",
