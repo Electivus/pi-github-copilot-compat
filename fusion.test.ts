@@ -79,6 +79,9 @@ function load(settings: Record<string, unknown> = {}) {
 	const virtualModels: ExtensionVirtualModel[] = [];
 	const handlers: { event: string; handler: Handler }[] = [];
 	const pi = {
+		registerFlag() {},
+		registerCommand() {},
+		getFlag: () => false,
 		registerProvider: (provider: Provider) => providers.push(provider),
 		registerVirtualModel: (model: ExtensionVirtualModel) => virtualModels.push(model),
 		on: (event: string, handler: Handler) => handlers.push({ event, handler }),
@@ -300,11 +303,14 @@ test("the extension registers the provider, a fusion virtual model and its handl
 	assert.equal(fusion.maxTokens, Math.min(...webSocket.map(({ maxTokens }) => maxTokens)));
 	assert.deepEqual(handlers.map(({ event }) => event).sort(), [
 		"after_provider_response",
+		"agent_settled",
 		"message_end",
 		"model_select",
 		"provider_stream_event",
 		"session_compact",
 		"session_start",
+		"session_tree",
+		"thinking_level_select",
 	]);
 
 	const { models, provider } = await harness(t);

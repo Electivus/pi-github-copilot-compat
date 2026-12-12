@@ -1,0 +1,425 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { InMemoryCredentialStore, type ModelThinkingLevel, type OAuthCredential } from "@earendil-works/pi-ai";
+import {
+	createAgentSessionFromServices,
+	createAgentSessionServices,
+	ModelRuntime,
+	SessionManager,
+	SettingsManager,
+} from "@earendil-works/pi-coding-agent";
+import { DECISION_MODEL, effortForScore, explicitThinking } from "./effort.ts";
+import extension from "./index.ts";
+import { closeCopilotWebSocketSessions } from "./websocket.ts";
+
+const id = "github-copilot-compat";
+const claude = "claude-haiku-5.5";
+const luna = "gpt-6-luna";
+const host = "api.business.githubcopilot.test";
+const levels = ["low", "medium", "high"] as const;
+
+function account(extra: Partial<OAuthCredential> = {}): OAuthCredential {
+	return {
+		type: "oauth",
+		access: "tid=fake;proxy-ep=proxy.business.githubcopilot.test;",
+		refresh: "fake-github-token",
+		expires: Date.now() + 3600_000,
+		availableModelIds: [claude, luna],
+		availableClassifierModelIds: [DECISION_MODEL],
+		webSocketModelIds: [luna],
+		chatCompletionsModelIds: [claude],
+		reasoningEffortLevels: { [claude]: [...levels] },
+		modelInfo: { [claude]: { name: "Haiku", efforts: [...levels] }, [luna]: { name: "Luna", efforts: [...levels] } },
+		...extra,
+	};
+}
+
+test("the score margin holds the previous automatic level and only picks supported levels", () => {
+	assert.equal(effortForScore(0.51, levels), "medium");
+	assert.equal(effortForScore(0.74, levels, "low"), "low");
+	assert.equal(effortForScore(0.75, levels, "low"), "medium");
+	assert.equal(effortForScore(1.26, levels, "high"), "high");
+	assert.equal(effortForScore(1.25, levels, "high"), "medium");
+	assert.equal(effortForScore(1.1, ["low", "high"], "medium"), "high");
+	assert.equal(effortForScore(1, ["low", "high"]), "low");
+	for (const invalid of [-1, NaN, Infinity, 2.1]) assert.equal(effortForScore(invalid, levels), undefined);
+});
+
+test("an explicit CLI thinking level takes precedence over the auto flag", () => {
+	assert.equal(explicitThinking(["--model", "x", "--thinking", "off"]), true);
+	assert.equal(explicitThinking(["--model", "github-copilot-compat/gpt-6-luna-ws:low"]), true);
+	assert.equal(explicitThinking(["--model", "x", "-p", "explain --thinking"]), false);
+});
+
+function decision(score: number) {
+	return Response.json({ answers: [{ type: "score", name: "effort", score, confidence: 1 }] });
+}
+
+async function sessionFixture(t: TestContext, opts: {
+	credential?: OAuthCredential;
+	modelId?: string;
+	saved?: Record<string, ModelThinkingLevel>;
+	read?: boolean;
+	retry?: boolean;
+} = {}) {
+	const root = mkdtempSync(join(tmpdir(), "pi-auto-effort-"));
+	writeFileSync(join(root, "example.txt"), "read the test fixture");
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const credentials = new InMemoryCredentialStore();
+	await credentials.modify(id, async () => opts.credential ?? account());
+	const requests: string[] = [];
+	const answers: ((request: Request) => Response | Promise<Response>)[] = [];
+	const sent: (string | undefined)[] = [];
+	const errors: string[] = [];
+	t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+		const request = new Request(input, init);
+		assert.equal(new URL(request.url).host, host);
+		switch (new URL(request.url).pathname) {
+			case "/v1/decisions": {
+				const body = await request.json();
+				assert.equal(body.model, DECISION_MODEL);
+				assert.equal(body.questions.length, 1);
+				requests.push(body.input);
+				const answer = answers.shift();
+				assert.ok(answer, "extra classification");
+				return answer(request);
+			}
+			case "/auto":
+				return Response.json({
+					selected_model: { id: claude }, session_token: "fake-fusion", expires_at: Date.now() / 1000 + 3600,
+				});
+			case "/chat/completions": {
+				const body = await request.json();
+				sent.push(body.reasoning_effort);
+				if (opts.retry && sent.length === 1) return new Response("busy", { status: 503 });
+				const read = opts.read && sent.length === 1;
+				const call = { index: 0, id: "call_example", type: "function", function: { name: "read", arguments: '{"path":"example.txt"}' } };
+				const delta = read ? { tool_calls: [call] } : { content: "ok" };
+				const chunk = { id: `fake-${sent.length}`, choices: [{ index: 0, delta, finish_reason: read ? "tool_calls" : "stop" }] };
+				return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, {
+					headers: { "Content-Type": "text/event-stream" },
+				});
+			}
+			default:
+				throw new Error("unexpected network request");
+		}
+	});
+	const modelRuntime = await ModelRuntime.create({ credentials, modelsPath: null });
+	const settingsManager = SettingsManager.inMemory({
+		defaultThinkingLevel: "high",
+		modelThinkingLevels: opts.saved,
+		retry: { enabled: !!opts.retry, maxRetries: 1, baseDelayMs: 1 },
+	});
+	const services = await createAgentSessionServices({
+		cwd: root,
+		agentDir: join(root, "agent"),
+		modelRuntime,
+		settingsManager,
+		resourceLoaderOptions: {
+			extensionFactories: [
+				// Delivery to the provider can be asynchronous even though setThinkingLevel is synchronous.
+				{ name: "earlier", factory: (pi) => { pi.on("thinking_level_select", async () => {}); } },
+				{ name: "copilot", factory: extension },
+			],
+			noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
+		},
+	});
+	const model = modelRuntime.getModel(id, opts.modelId ?? claude);
+	assert.ok(model);
+	const { session } = await createAgentSessionFromServices({
+		services, sessionManager: SessionManager.inMemory(root), model, tools: opts.read ? ["read"] : [],
+	});
+	t.after(() => session.dispose());
+	await session.bindExtensions({ mode: "print", onError: (error) => errors.push(error.error) });
+	const prompt = async (text: string) => {
+		await session.prompt(text);
+		assert.deepEqual(errors, []);
+	};
+	return { session, prompt, settingsManager, requests, answers, sent, credentials, modelRuntime };
+}
+
+test("a Pi session opts in, dispatches and records the chosen level, and restores the manual setting", async (t) => {
+	const { session, prompt, settingsManager, requests, answers, sent } = await sessionFixture(t);
+	await prompt("Before");
+	assert.deepEqual(sent, ["high"]);
+	await prompt("/copilot-effort auto");
+	answers.push(() => decision(0));
+	await prompt("Rename a local variable");
+	assert.deepEqual(sent, ["high", "low"]);
+	assert.deepEqual(requests, [JSON.stringify({ request: "Rename a local variable" })]);
+	assert.equal(session.thinkingLevel, "high");
+	assert.equal(settingsManager.getDefaultThinkingLevel(), "high");
+	const assistant = session.messages.findLast((m) => m.role === "assistant");
+	assert.equal(assistant?.thinkingLevel, "low");
+	await prompt("Pode continuar.");
+	assert.deepEqual(sent, ["high", "low", "low"]);
+	assert.equal(requests.length, 1);
+	await prompt("/copilot-effort off");
+	await prompt("Again");
+	assert.deepEqual(sent, ["high", "low", "low", "high"]);
+	assert.equal(requests.length, 1);
+});
+
+test("a manual change, even while a decision is pending, wins and disarms auto", async (t) => {
+	const { session, prompt, requests, answers, sent } = await sessionFixture(t);
+	await prompt("/copilot-effort auto");
+	const started = Promise.withResolvers<void>();
+	const reply = Promise.withResolvers<Response>();
+	answers.push(() => {
+		started.resolve();
+		return reply.promise;
+	});
+	const running = prompt("Give a short answer");
+	await started.promise;
+	session.setThinkingLevel("medium");
+	reply.resolve(decision(0));
+	await running;
+	await prompt("Do more");
+	assert.deepEqual(sent, ["medium", "medium"]);
+	assert.equal(session.thinkingLevel, "medium");
+	assert.equal(requests.length, 1);
+});
+
+test("switching away and back does not re-enable automatic effort", async (t) => {
+	const { session, prompt, requests, answers, sent, modelRuntime } = await sessionFixture(t);
+	await prompt("/copilot-effort auto");
+	answers.push(() => decision(0));
+	await prompt("Show the branch");
+	await session.setModel(modelRuntime.getModel(id, "fusion")!);
+	await session.setModel(modelRuntime.getModel(id, claude)!);
+	await prompt("Next question");
+	assert.deepEqual(sent, ["low", "high"]);
+	assert.equal(requests.length, 1);
+});
+
+test("an explicit scope for the physical model on Fusion takes precedence", async (t) => {
+	const { session, prompt, requests, sent, modelRuntime } = await sessionFixture(t, { modelId: "fusion" });
+	session.setScopedModels([{ model: modelRuntime.getModel(id, claude)!, thinkingLevel: "medium" }]);
+	await prompt("/copilot-effort auto");
+	await prompt("Check the answer");
+	assert.deepEqual(sent, ["medium"]);
+	assert.deepEqual(requests, []);
+});
+
+test("a saved level suppresses classification on the direct and routed models", async (t) => {
+	for (const modelId of [claude, "fusion", "fusion-high"]) {
+		await t.test(modelId, async (t) => {
+			const { prompt, requests, sent } = await sessionFixture(t, {
+				modelId, saved: { [`${id}/${claude}`]: "medium" },
+			});
+			await prompt("/copilot-effort auto");
+			await prompt("Check the answer");
+			assert.deepEqual(requests, []);
+			assert.deepEqual(sent, ["medium"]);
+		});
+	}
+});
+
+test("a sole level, old login or revoked decision model makes no classification request", async (t) => {
+	for (const [label, extra] of [
+		["one", { reasoningEffortLevels: { [claude]: ["high"] } }],
+		["old", { availableClassifierModelIds: undefined }],
+		["revoked", { availableClassifierModelIds: [] }],
+	] as const) {
+		await t.test(label, async (t) => {
+			const { prompt, requests, sent } = await sessionFixture(t, { credential: account(extra) });
+			await prompt("/copilot-effort auto");
+			await prompt("Check the answer");
+			assert.deepEqual(requests, []);
+			assert.deepEqual(sent, ["high"]);
+		});
+	}
+});
+
+test("a classifier error falls back to the selected level, then to the last valid choice", async (t) => {
+	const { prompt, requests, answers, sent } = await sessionFixture(t);
+	await prompt("/copilot-effort auto");
+	answers.push(
+		() => new Response("", { status: 503 }),
+		() => decision(0),
+		() => decision(5),
+		() => Response.json({ answers: [] }),
+		() => decision(0.74),
+		() => decision(0.75),
+	);
+	for (let n = 0; n < 6; n++) await prompt(`Task ${n}`);
+	assert.deepEqual(sent, ["high", "low", "low", "low", "low", "medium"]);
+	assert.equal(requests.length, 6);
+});
+
+test("the classifier sees only the bounded current text, never previous messages", async (t) => {
+	const { prompt, requests, answers, sent } = await sessionFixture(t);
+	await prompt("earlier user data");
+	await prompt("/copilot-effort auto");
+	answers.push(() => decision(1), () => decision(1));
+	await prompt("a".repeat(4020));
+	await prompt("b".repeat(3999) + "🔍");
+	assert.deepEqual(requests.map((r) => JSON.parse(r)), [{ request: "a".repeat(4000) }, { request: "b".repeat(3999) }]);
+	assert.deepEqual(sent, ["high", "medium", "medium"]);
+});
+
+test("automatic effort on a converted model respects the credential on both paths", async (t) => {
+	for (const modelId of [claude, "fusion-high"]) {
+		await t.test(modelId, async (t) => {
+			const { session, prompt, requests, answers, sent } = await sessionFixture(t, {
+				modelId,
+				credential: account({ reasoningEffortLevels: { [claude]: ["medium", "high"] } }),
+			});
+			await prompt("/copilot-effort auto");
+			answers.push(() => decision(0));
+			await prompt("Another simple task");
+			await prompt("Continue");
+			assert.deepEqual(sent, ["medium", "medium"]);
+			assert.equal(session.thinkingLevel, "high");
+			assert.equal(session.messages.findLast((message) => message.role === "assistant")?.thinkingLevel, "medium");
+			assert.equal(requests.length, 1);
+		});
+	}
+});
+
+test("a credential change between classifier lookup and dispatch cannot send the prompt", async (t) => {
+	const { prompt, requests, answers, sent, credentials } = await sessionFixture(t);
+	await prompt("/copilot-effort auto");
+	answers.push(() => decision(0));
+	await credentials.modify(id, async () => account({ availableClassifierModelIds: [] }));
+	await prompt("Test the fallback");
+	assert.deepEqual(requests, []);
+	assert.deepEqual(sent, ["high"]);
+});
+
+test("the session abort signal stops a pending classification", async (t) => {
+	const { session, prompt, answers, requests } = await sessionFixture(t);
+	await prompt("/copilot-effort auto");
+	const started = Promise.withResolvers<void>();
+	let aborted = false;
+	answers.push((request) => new Promise<Response>((_, reject) => {
+		started.resolve();
+		request.signal.addEventListener("abort", () => {
+			aborted = true;
+			reject(request.signal.reason);
+		});
+	}));
+	const task = prompt("Cancel this request");
+	await started.promise;
+	await session.abort();
+	await task;
+	assert.equal(aborted, true);
+	assert.equal(requests.length, 1);
+	assert.equal(session.thinkingLevel, "high");
+});
+
+test("a tool result and a retry keep the level without another classification", async (t) => {
+	for (const modelId of [claude, "fusion", "fusion-high"]) {
+		for (const read of [true, false]) {
+			await t.test(`${modelId} ${read ? "read" : "retry"}`, async (t) => {
+				const { session, prompt, requests, answers, sent } = await sessionFixture(t, { modelId, read, retry: !read });
+				await prompt("/copilot-effort auto");
+				answers.push(() => decision(0));
+				await prompt("Read the example");
+				assert.deepEqual(sent, ["low", "low"]);
+				assert.equal(requests.length, 1);
+				if (read) {
+					const result = session.messages.find((message) => message.role === "toolResult");
+					assert.equal(result?.isError, false);
+					assert.match(JSON.stringify(result?.content), /read the test fixture/);
+				}
+				const final = session.messages.findLast((message) => message.role === "assistant");
+				assert.equal(final?.thinkingLevel, "low");
+				assert.equal(final?.stopReason, "stop");
+				assert.equal(session.thinkingLevel, "high");
+			});
+		}
+	}
+});
+
+test("automatic effort works with both in-history and request-wide WebSocket effort", async (t) => {
+	for (const wire of [luna, "gpt-5.6-luna"]) {
+		await t.test(wire, async (t) => {
+			const { session, prompt, requests, answers } = await sessionFixture(t, {
+				modelId: `${wire}-ws`,
+				credential: account({
+					webSocketModelIds: [wire],
+					availableModelIds: [wire],
+					modelInfo: { [wire]: { name: "Luna", efforts: [...levels] } },
+				}),
+			});
+			const fields: string[] = [];
+			const updates: (string | undefined)[] = [];
+			class Socket extends EventTarget {
+				constructor() {
+					super();
+					queueMicrotask(() => this.dispatchEvent(new Event("open")));
+				}
+				send(frame: string) {
+					const body = JSON.parse(frame);
+					assert.equal(body.model, wire);
+					fields.push(body.reasoning.effort);
+					updates.push(body.input.findLast((item: { type: string }) => item.type === "configuration_update")?.reasoning.effort);
+					const event = { type: "response.completed", response: { status: "completed", output: [] } };
+					queueMicrotask(() => this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(event) })));
+				}
+				close() {}
+			}
+			const original = globalThis.WebSocket;
+			Object.defineProperty(globalThis, "WebSocket", { value: Socket });
+			t.after(() => {
+				closeCopilotWebSocketSessions();
+				Object.defineProperty(globalThis, "WebSocket", { value: original });
+			});
+			await prompt("/copilot-effort auto");
+			answers.push(() => decision(0), () => decision(2));
+			await prompt("Identify the current branch");
+			await prompt("Diagnose a distributed race");
+			await prompt("Pode seguir com isso");
+			assert.equal(requests.length, 2);
+			assert.equal(session.thinkingLevel, "high");
+			assert.deepEqual(session.messages.filter((m) => m.role === "assistant").map((m) => m.stopReason), ["stop", "stop", "stop"]);
+			if (wire === luna) {
+				assert.deepEqual(updates, ["low", "high", "high"]);
+				assert.equal(new Set(fields).size, 1);
+			} else {
+				assert.deepEqual(updates, [undefined, undefined, undefined]);
+				assert.deepEqual(fields, ["low", "high", "high"]);
+			}
+		});
+	}
+});
+
+test("a queued follow-up gets its own decision and the session restores the original level", async (t) => {
+	const { session, prompt, answers, requests, sent } = await sessionFixture(t);
+	await prompt("/copilot-effort auto");
+	const started = Promise.withResolvers<void>();
+	const reply = Promise.withResolvers<Response>();
+	answers.push(() => {
+		started.resolve();
+		return reply.promise;
+	}, () => decision(1));
+	const first = prompt("Show the branch");
+	await started.promise;
+	await session.followUp("Update the tests");
+	reply.resolve(decision(0));
+	await first;
+	assert.deepEqual(requests.map((r) => JSON.parse(r).request), ["Show the branch", "Update the tests"]);
+	assert.deepEqual(sent, ["low", "medium"]);
+	assert.equal(session.thinkingLevel, "high");
+});
+
+test("a decision timeout releases the chat even if a transport ignores cancellation", { timeout: 3000 }, async (t) => {
+	const { session, prompt, answers, sent } = await sessionFixture(t);
+	await prompt("/copilot-effort auto");
+	const timeout = AbortSignal.timeout;
+	const controller = new AbortController();
+	t.mock.method(AbortSignal, "timeout", (ms: number) => ms === 5000 ? controller.signal : timeout(ms));
+	const late = Promise.withResolvers<Response>();
+	answers.push(() => {
+		controller.abort();
+		return late.promise;
+	});
+	await prompt("Handle a timeout");
+	late.resolve(decision(0));
+	assert.deepEqual(sent, ["high"]);
+	assert.equal(session.thinkingLevel, "high");
+});
