@@ -47,12 +47,13 @@ export type RoutingRequest = {
 
 type Session =
 	| { state: "routing"; route: Promise<Route> }
-	| { state: "ready"; route: Route }
+	| { state: "ready" | "requested"; route: Route }
 	| { state: "compacted"; route: Route };
 
 export type FusionRouter = {
 	route(request: RoutingRequest): Promise<Route>;
 	compacted(sessionId: string): void;
+	requestSelection(sessionId: string): void;
 	liveRoute(sessionId: string): Route | undefined;
 	forget(sessionId: string): void;
 };
@@ -82,7 +83,11 @@ export function createFusionRouter(tier: FusionTier = "balance"): FusionRouter {
 				return track(sessionId, requestRoute(request, tier), undefined);
 			}
 			switch (session.state) {
+				case "requested":
 				case "ready":
+					if (session.state === "requested" && request.userTurn) {
+						return track(sessionId, routeAgain(session.route, request, tier), { state: "ready", route: session.route });
+					}
 					// VS Code routes again when a turn brings an image and the session's model may not read it.
 					if (request.hasImage && !seesImages(session.route)) {
 						return track(sessionId, routeAgain(session.route, request, tier), session);
@@ -101,9 +106,13 @@ export function createFusionRouter(tier: FusionTier = "balance"): FusionRouter {
 					return track(sessionId, routeAgain(session.route, request, tier), session);
 			}
 		},
+		requestSelection(sessionId) {
+			const session = sessions.get(sessionId);
+			if (session?.state === "ready") session.state = "requested";
+		},
 		compacted(sessionId) {
 			const session = sessions.get(sessionId);
-			if (session?.state === "ready") sessions.set(sessionId, { state: "compacted", route: session.route });
+			if (session && session.state !== "routing") sessions.set(sessionId, { state: "compacted", route: session.route });
 		},
 		liveRoute(sessionId) {
 			const session = sessions.get(sessionId);

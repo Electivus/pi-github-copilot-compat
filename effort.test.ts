@@ -8,6 +8,7 @@ import {
 	createAgentSessionFromServices,
 	createAgentSessionServices,
 	createEventBus,
+	initTheme,
 	ModelRuntime,
 	parseArgs,
 	SessionManager,
@@ -69,6 +70,7 @@ async function sessionFixture(t: TestContext, opts: {
 	args?: string[];
 	template?: string;
 	routeReply?: () => Response;
+	ui?: boolean;
 	read?: boolean;
 	reads?: string[];
 	retryAt?: number;
@@ -172,7 +174,16 @@ async function sessionFixture(t: TestContext, opts: {
 		sessionStartEvent: opts.reason ? { type: "session_start", reason: opts.reason } : undefined,
 	});
 	t.after(() => session.dispose());
-	await session.bindExtensions({ mode: "print", onError: (error) => errors.push(error.error) });
+	if (opts.ui) initTheme("dark", false);
+	const statuses = new Map<string, string>();
+	const uiContext = opts.ui ? {
+		...session.extensionRunner.getUIContext(),
+		setStatus(key: string, text?: string) {
+			if (text === undefined) statuses.delete(key);
+			else statuses.set(key, text);
+		},
+	} : undefined;
+	await session.bindExtensions({ uiContext, mode: opts.ui ? "tui" : "print", onError: (error) => errors.push(error.error) });
 	t.mock.method(session.extensionRunner.getUIContext(), "notify", (message: string, type?: string) => {
 		notifications.push({ message, type });
 	});
@@ -186,7 +197,7 @@ async function sessionFixture(t: TestContext, opts: {
 		assert.deepEqual(errors, []);
 		return enabled;
 	};
-	return { session, prompt, routes, chats, queryAutoEffort, settingsManager, requests, answers, sent, credentials, modelRuntime, notifications };
+	return { session, prompt, statuses, routes, chats, queryAutoEffort, settingsManager, requests, answers, sent, credentials, modelRuntime, notifications };
 }
 
 test("the effort query replies synchronously for the active parent session and eligible child models", async (t) => {
@@ -452,6 +463,79 @@ test("an unrelated file at the preference path is neither an opt-in nor overwrit
 	}
 	assert.equal(queryAutoEffort(), false);
 	assert.equal(readFileSync(marker, "utf8"), "unrelated content");
+});
+
+test("reroute on a direct model explains the requirement without sending a request", async (t) => {
+	const { prompt, routes, sent, notifications } = await sessionFixture(t, { ui: true });
+	await prompt("/copilot-reroute");
+	assert.deepEqual(routes, []);
+	assert.deepEqual(sent, []);
+	assert.match(notifications.at(-1)?.message ?? "", /Select a Copilot Fusion model/);
+});
+
+test("the footer reports each effort decision and a manual change clears it", async (t) => {
+	const { session, prompt, answers, statuses } = await sessionFixture(t, { ui: true });
+	await prompt("/copilot-effort auto");
+	answers.push(() => decision(0), () => decision(2), () => decision(2));
+	await prompt("Show the branch");
+	assert.equal(statuses.get("copilot-effort"), "Copilot effort: auto · low");
+	await prompt("Prove the invariant");
+	assert.equal(statuses.get("copilot-effort"), "Copilot effort: auto · low → high");
+	await prompt("Verify it again");
+	assert.equal(statuses.get("copilot-effort"), "Copilot effort: auto · high (kept)");
+	session.setThinkingLevel("medium");
+	await prompt("Use my setting");
+	assert.equal(statuses.has("copilot-effort"), false);
+});
+
+test("the Fusion footer distinguishes a kept model from a switch and reroutes only on the next prompt", async (t) => {
+	const other = "claude-sonnet-4.6";
+	for (const modelId of ["fusion", "fusion-high"]) {
+		await t.test(modelId, async (t) => {
+			let pick = claude;
+			const { session, prompt, routes, statuses, modelRuntime } = await sessionFixture(t, {
+				modelId, ui: true,
+				credential: account({ availableModelIds: [claude, luna, other], chatCompletionsModelIds: [claude, other] }),
+				routeReply: () => Response.json({
+					selected_model: { id: pick }, session_token: "fixture", expires_at: Date.now() / 1000 + 3600,
+				}),
+			});
+			await prompt("First");
+			assert.equal(statuses.get("copilot-fusion"), `Fusion: ${claude}`);
+			await prompt("Second");
+			assert.equal(statuses.get("copilot-fusion"), `Fusion: ${claude} (kept)`);
+			await prompt("/copilot-reroute");
+			await prompt("/copilot-reroute");
+			assert.deepEqual(routes, ["First"]);
+			pick = other;
+			await prompt("Change task");
+			assert.equal(statuses.get("copilot-fusion"), `Fusion: ${claude} → ${other}`);
+			await prompt("Another");
+			assert.deepEqual(routes, ["First", "Change task"]);
+			assert.equal(statuses.get("copilot-fusion"), `Fusion: ${other} (kept)`);
+			const direct = modelRuntime.getModel(id, claude);
+			assert.ok(direct);
+			await session.setModel(direct);
+			assert.equal(statuses.has("copilot-fusion"), false);
+		});
+	}
+});
+
+test("a failed manual reroute keeps the working route and consumes the request", async (t) => {
+	let fail = false;
+	const { prompt, sent, routes, statuses } = await sessionFixture(t, {
+		modelId: "fusion", ui: true, routeReply: () => fail ? new Response("", { status: 503 }) : Response.json({
+			selected_model: { id: claude }, session_token: "fixture", expires_at: Date.now() / 1000 + 3600,
+		}),
+	});
+	await prompt("One");
+	fail = true;
+	await prompt("/copilot-reroute");
+	await prompt("Two");
+	await prompt("Three");
+	assert.deepEqual(routes, ["One", "Two"]);
+	assert.equal(sent.length, 3);
+	assert.equal(statuses.get("copilot-fusion"), `Fusion: ${claude} (kept)`);
 });
 
 test("an explicit scope for the physical model on Fusion takes precedence", async (t) => {
