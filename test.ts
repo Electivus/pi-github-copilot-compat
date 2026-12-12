@@ -764,7 +764,7 @@ test("long cache retention marks a Claude request's system prompt and last messa
 	assert.ok(marks[3].every(([, mark]) => mark === undefined));
 });
 
-test("a one-hour cache write that Copilot lists in copilot_usage costs twice the input price", async (t) => {
+test("Chat Completions prices each five-minute and one-hour cache write in copilot_usage once", async (t) => {
 	const { provider, credentials, models } = setup();
 	await credentials.modify(provider.id, async () => fakeCredential());
 	const model = models.getModel(provider.id, claude);
@@ -819,12 +819,35 @@ test("a one-hour cache write that Copilot lists in copilot_usage costs twice the
 			row("output", output),
 		],
 	});
-	const cases: [string, typeof globalThis.fetch, ReturnType<typeof counted>][] = [
+	const cases: [string, typeof globalThis.fetch, ReturnType<typeof counted>, ("short" | "long")?][] = [
+		["a reply with only a five-minute write", reply(usage(), listed(2_500)), counted(3_500, 2_500, undefined), "short"],
+		[
+			"a five-minute write with a null cache_write_tokens",
+			reply(usage({ cache_write_tokens: null }), listed(2_500)),
+			counted(3_500, 2_500, undefined),
+			"short",
+		],
+		[
+			"a five-minute write already counted in usage",
+			reply(usage({ cache_write_tokens: 2_500 }), listed(2_500)),
+			counted(3_500, 2_500, undefined),
+			"short",
+		],
 		["a reply whose usage does not name the write", reply(usage(), listed(0, 2_500)), counted(3_500, 0, 2_500)],
 		[
 			"a reply whose usage already names the write",
 			reply(usage({ cache_write_tokens: 2_500 }), listed(0, 2_500)),
 			counted(3_500, 0, 2_500),
+		],
+		[
+			"five-minute and one-hour writes missing from usage",
+			reply(usage(), listed(600, 2_500)),
+			counted(2_900, 600, 2_500),
+		],
+		[
+			"five-minute and one-hour writes partly counted in usage",
+			reply(usage({ cache_write_tokens: 600 }), listed(600, 2_500)),
+			counted(2_900, 600, 2_500),
 		],
 		[
 			"a reply whose usage names five-minute and one-hour writes",
@@ -833,11 +856,12 @@ test("a one-hour cache write that Copilot lists in copilot_usage costs twice the
 		],
 		["a reply without copilot_usage", reply(usage()), counted(6_000, 0, undefined)],
 		["a reply that lists no one-hour write", reply(usage(), listed(0, 0)), counted(6_000, 0, 0)],
-		["a reply with only a five-minute write", reply(usage(), listed(2_500)), counted(6_000, 0, undefined)],
+		["writes that together exceed the input", reply(usage(), listed(4_000, 2_500)), counted(6_000, 0, undefined)],
+		["an invalid five-minute count", reply(usage(), listed(-1, 2_500)), counted(6_000, 0, undefined)],
 		["a one-hour count above the uncached input", reply(usage(), listed(0, 7_000)), counted(6_000, 0, undefined)],
 		["a one-hour count that is not a number", reply(usage(), listed(0, "2500")), counted(6_000, 0, undefined)],
 	];
-	for (const [name, fetch, expected] of cases) {
+	for (const [name, fetch, expected, cacheRetention = "long"] of cases) {
 		await t.test(name, async () => {
 			const chunks: unknown[] = [];
 			const onProviderStreamEvent = (chunk: unknown) => {
@@ -845,7 +869,7 @@ test("a one-hour cache write that Copilot lists in copilot_usage costs twice the
 			};
 			const simple = await models.completeSimple(model, context, {
 				fetch,
-				cacheRetention: "long",
+				cacheRetention,
 				onProviderStreamEvent,
 			});
 			const plain = await models.complete(model, context, { fetch, onProviderStreamEvent });
@@ -864,6 +888,14 @@ test("a one-hour cache write that Copilot lists in copilot_usage costs twice the
 			assert.equal(chunks.length, 4);
 		});
 	}
+	await t.test("a malformed cache_write_tokens leaves Pi's original usage unchanged", async () => {
+		const malformed = usage({ cache_write_tokens: "600" });
+		const original = await models.completeSimple(model, context, { fetch: reply(malformed) });
+		const billed = await models.completeSimple(model, context, { fetch: reply(malformed, listed(2_500)) });
+		assert.equal(original.stopReason, "stop");
+		assert.equal(billed.stopReason, "stop");
+		assert.deepEqual(billed.usage, original.usage);
+	});
 });
 
 test("a model with a pricier long-context tier defaults to the cheaper window and adds a -long variant", async () => {
