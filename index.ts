@@ -521,11 +521,12 @@ function fusionModel(
 		...limits,
 		async route(request, ctx) {
 			const sessionId = ctx.sessionManager.getSessionId();
+			const decision = auto.forRoute(request, ctx);
 			// The level saved for the routed model wins over the one selected for Fusion, as when that model is picked.
 			// Pi clamps the level again against its catalog entry, which for a converted model has Pi's built-in levels
 			// and not the ones Copilot declares, so the level is clamped here against the entry as a request sees it.
 			const routed = async (model: Model<Api>) => {
-				const level = savedLevel(model) ?? await auto.routed(model, request, ctx) ?? request.thinkingLevel;
+				const level = savedLevel(model) ?? await decision?.level(model) ?? request.thinkingLevel;
 				return { model, thinkingLevel: clampThinkingLevel(model, level) };
 			};
 			if (request.reason === "direct") {
@@ -548,7 +549,12 @@ function fusionModel(
 				return users?.length ? users : request.messages;
 			};
 			const previous = fusion.liveRoute(sessionId)?.modelId;
+			const checkEarly = decision?.checkEarly;
 			const chosen = await fusion.route({
+				checkEarly: checkEarly && (async (route) => {
+					const model = provider.fusionModel(route);
+					return !!model && checkEarly(model);
+				}),
 				sessionId,
 				origin: auth.baseUrl ?? sample.baseUrl,
 				headers: { ...auth.headers, Authorization: `Bearer ${auth.apiKey}` },

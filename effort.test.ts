@@ -69,7 +69,7 @@ async function sessionFixture(t: TestContext, opts: {
 	saved?: Record<string, ModelThinkingLevel>;
 	args?: string[];
 	template?: string;
-	routeReply?: () => Response;
+	routeReply?: (body: { multi_turn?: unknown }) => Response;
 	ui?: boolean;
 	read?: boolean;
 	reads?: string[];
@@ -117,12 +117,14 @@ async function sessionFixture(t: TestContext, opts: {
 				assert.ok(answer, "extra classification");
 				return answer(request);
 			}
-			case "/auto":
-				routes.push((await request.json()).prompt);
-				if (opts.routeReply) return opts.routeReply();
+			case "/auto": {
+				const route = await request.json();
+				routes.push(route.prompt);
+				if (opts.routeReply) return opts.routeReply(route);
 				return Response.json({
 					selected_model: { id: claude }, session_token: "fake-fusion", expires_at: Date.now() / 1000 + 3600,
 				});
+			}
 			case "/chat/completions": {
 				const body = await request.json();
 				chats.push(body.messages.findLast((m: { role: string }) => m.role === "user").content[0].text);
@@ -594,18 +596,109 @@ test("a classifier error falls back to the selected level, then to the last vali
 	assert.equal(requests.length, 6);
 });
 
+const earlyFlag = "--copilot-fusion-early";
+const autoEarly = ["--copilot-auto-effort", earlyFlag];
+const secondModel = "claude-sonnet-4.6";
+const twoModels = () => account({
+	availableModelIds: [claude, luna, secondModel],
+	chatCompletionsModelIds: [claude, secondModel],
+	reasoningEffortLevels: { [claude]: [...levels], [secondModel]: ["low", "medium"] },
+	modelInfo: {
+		[claude]: { name: "Haiku", efforts: [...levels] },
+		[secondModel]: { name: "Sonnet", efforts: ["low", "medium"] },
+	},
+});
+
+const baseline = { reasoning: 0.2, debugging: 0.2, code_gen: 0.2, tool_use: 0.2 };
+function modelCard(model = claude, reasoning = 0.2, context = 0) {
+	return Response.json({
+		selected_model: { id: model }, session_token: "fixture", expires_at: Date.now() / 1000 + 3600,
+		multi_turn_mode: "model_cards", hydra_scores: { ...baseline, reasoning },
+		multi_turn: {
+			enabled: true, initial_skip: 2, anchor_skip: 0, max_skip: 8, backoff_coefficient: 2,
+			context_window: context, escalate_threshold: 2, sigma: baseline,
+		},
+	});
+}
+
+test("a strong effort increase can check Fusion early and reuses one decision on the resulting model", async (t) => {
+	for (const modelId of ["fusion", "fusion-high"]) {
+		await t.test(modelId, async (t) => {
+			const checks: unknown[] = [];
+			const { prompt, routes, requests, answers, sent, statuses } = await sessionFixture(t, {
+				modelId, ui: true, args: autoEarly, credential: twoModels(), retryAt: 3,
+				routeReply: ({ multi_turn }) => {
+					checks.push(multi_turn);
+					return checks.length < 3 ? modelCard() : modelCard(secondModel, 0.9);
+				},
+			});
+			answers.push(() => decision(0), () => decision(0), () => decision(1.75));
+			await prompt("One");
+			await prompt("Two");
+			await prompt("Prove consistency");
+			assert.deepEqual(routes, ["One", "Two", "Prove consistency"]);
+			assert.deepEqual(checks[2], {
+				routing_intent: "drift_check", turns_since_anchor: 2, current_skip_window: 4, anchor_cap_vector: baseline,
+			});
+			assert.equal(requests.length, 3);
+			assert.deepEqual(sent, ["low", "low", "medium", "medium"]);
+			assert.equal(statuses.get("copilot-fusion"), `Fusion: ${claude} → ${secondModel}`);
+		});
+	}
+});
+
+test("an early check cannot force a switch or postpone the next scheduled check", async (t) => {
+	for (const result of ["hold", "error"]) {
+		await t.test(result, async (t) => {
+			let attempt = 0;
+			const { prompt, routes, requests, answers, sent, statuses } = await sessionFixture(t, {
+				modelId: "fusion", ui: true, args: autoEarly, credential: twoModels(),
+				routeReply: () => {
+					if (++attempt !== 3) return modelCard();
+					return result === "hold" ? modelCard(secondModel) : new Response("", { status: 503 });
+				},
+			});
+			answers.push(() => decision(0), () => decision(0), () => decision(2), () => decision(2), () => decision(2));
+			for (const task of ["One", "Two", "Three", "Four", "Five"]) await prompt(task);
+			assert.deepEqual(routes, ["One", "Two", "Three", "Five"]);
+			assert.equal(requests.length, 5);
+			assert.deepEqual(sent, ["low", "low", "high", "high", "high"]);
+			assert.equal(statuses.get("copilot-fusion"), `Fusion: ${claude} (kept)`);
+		});
+	}
+});
+
+test("native checks run independently and never duplicate a decision or an early check", async (t) => {
+	for (const [name, args, scores] of [
+		["default", ["--copilot-auto-effort"], [0, 0, 2, 0, 2]],
+		["automatic effort off", [earlyFlag], []],
+		["below threshold", autoEarly, [0, 0, 1.74, 0, 2]],
+		["scheduled rise", autoEarly, [0, 2, 2, 0, 2]],
+		["failed and invalid decisions", autoEarly, [0, 0, undefined, 5, 2]],
+	] as const) {
+		await t.test(name, async (t) => {
+			const { prompt, routes, requests, answers } = await sessionFixture(t, {
+				modelId: "fusion-high", args: [...args], routeReply: () => modelCard(),
+			});
+			for (const score of scores) answers.push(() => score === undefined ? new Response("", { status: 503 }) : decision(score));
+			for (const task of ["One", "Two", "Three", "Four", "Five"]) await prompt(task);
+			assert.deepEqual(routes, ["One", "Two", "Five"]);
+			assert.equal(requests.length, scores.length);
+		});
+	}
+});
+
+test("without a policy an effort increase does not route, and a manual selection still runs once", async (t) => {
+	const { prompt, routes, requests, answers } = await sessionFixture(t, { modelId: "fusion", args: autoEarly });
+	answers.push(() => decision(0), () => decision(2), () => decision(0), () => decision(2));
+	for (const task of ["One", "Two", "Three", "/copilot-reroute", "Four"]) await prompt(task);
+	assert.deepEqual(routes, ["One", "Four"]);
+	assert.equal(requests.length, 4);
+});
+
 test("Fusion history excludes extension messages that Pi presents as user text to the chat model", async (t) => {
-	const scores = { reasoning: 0.25, debugging: 0.25, code_gen: 0.25, tool_use: 0.25 };
 	const { session, prompt, routes } = await sessionFixture(t, {
-		modelId: "fusion",
-		routeReply: () => Response.json({
-			selected_model: { id: claude }, session_token: "fake", expires_at: Date.now() / 1000 + 3600,
-			multi_turn_mode: "model_cards", hydra_scores: scores,
-			multi_turn: {
-				enabled: true, initial_skip: 1, anchor_skip: 0, max_skip: 4, backoff_coefficient: 2,
-				context_window: 2, escalate_threshold: 2, sigma: scores,
-			},
-		}),
+		modelId: "fusion", routeReply: () => modelCard(claude, 0.2, 2),
 	});
 	await prompt("Explain the queue");
 	await session.sendCustomMessage({ customType: "fixture", content: "extension note", display: false });

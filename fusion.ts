@@ -40,6 +40,7 @@ export type RoutingRequest = {
 	headers: Record<string, string>;
 	messages: () => readonly Message[];
 	userTurn: boolean;
+	checkEarly?: (route: Route) => Promise<boolean>;
 	hasImage: boolean;
 	reachable: (route: Route) => boolean;
 	signal?: AbortSignal;
@@ -94,12 +95,15 @@ export function createFusionRouter(tier: FusionTier = "balance"): FusionRouter {
 					}
 					if (request.userTurn && session.route.drift) {
 						const drift = session.route.drift;
-						const next = { ...drift, turns: drift.turns + 1 };
-						if (next.remaining === 0) {
-							return track(sessionId, checkDrift(session.route, request, tier, next), session);
+						const scheduled = drift.remaining === 0;
+						const next = {
+							...session.route,
+							drift: { ...drift, turns: drift.turns + 1, remaining: Math.max(0, drift.remaining - 1) },
+						};
+						if (scheduled || request.checkEarly) {
+							return track(sessionId, checkDrift(next, request, tier, scheduled), session);
 						}
-						next.remaining--;
-						session.route = { ...session.route, drift: next };
+						session.route = next;
 					}
 					return session.route;
 				case "compacted":
@@ -129,15 +133,21 @@ function seesImages(route: Route): boolean {
 	return route.vision ?? route.withImage;
 }
 
-async function checkDrift(previous: Route, request: RoutingRequest, tier: FusionTier, drift: Drift): Promise<Route> {
+async function checkDrift(previous: Route & { drift: Drift }, request: RoutingRequest, tier: FusionTier, scheduled: boolean): Promise<Route> {
+	if (!scheduled) {
+		const early = await request.checkEarly?.(previous);
+		request.signal?.throwIfAborted();
+		if (!early) return previous;
+	}
+	const { drift } = previous;
 	try {
 		const candidate = await requestRoute(request, tier, drift);
 		if (!candidate.drift) return { ...previous, drift: undefined };
 		if (escalates(drift, candidate.drift)) return candidate;
-		return { ...previous, drift: hold(drift, candidate.drift) };
+		return scheduled ? { ...previous, drift: hold(drift, candidate.drift) } : previous;
 	} catch (error) {
 		if (request.signal?.aborted) throw error;
-		return { ...previous, drift };
+		return previous;
 	}
 }
 
