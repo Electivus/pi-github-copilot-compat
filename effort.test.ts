@@ -621,6 +621,32 @@ function modelCard(model = claude, reasoning = 0.2, context = 0) {
 	});
 }
 
+test("the Fusion footer drops the previous automatic effort when the next model has a saved level", async (t) => {
+	for (const modelId of ["fusion", "fusion-high"]) {
+		await t.test(modelId, async (t) => {
+			let pick = claude;
+			const { session, prompt, requests, answers, sent, statuses } = await sessionFixture(t, {
+				modelId, ui: true, credential: twoModels(), routeReply: () => modelCard(pick),
+				saved: { [`${id}/${secondModel}`]: "medium" },
+			});
+			await prompt("/copilot-effort auto");
+			answers.push(() => decision(0));
+			await prompt("Show the branch");
+			assert.equal(statuses.get("copilot-effort"), "Copilot effort: auto · low");
+
+			pick = secondModel;
+			await prompt("/copilot-reroute");
+			await prompt("Review the changes");
+			assert.deepEqual(sent, ["low", "medium"]);
+			assert.equal(requests.length, 1);
+			const reply = session.messages.findLast((m) => m.role === "assistant");
+			assert.equal(reply?.model, secondModel);
+			assert.equal(reply?.thinkingLevel, "medium");
+			assert.equal(statuses.get("copilot-effort"), "Copilot effort: auto");
+		});
+	}
+});
+
 test("a strong effort increase can check Fusion early and reuses one decision on the resulting model", async (t) => {
 	for (const modelId of ["fusion", "fusion-high"]) {
 		await t.test(modelId, async (t) => {
