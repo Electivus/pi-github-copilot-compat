@@ -23,10 +23,11 @@ import {
 	type UserMessage,
 } from "@earendil-works/pi-ai";
 import { calculateCost, lazyStream, openAICompletionsApi, openAIResponsesApi } from "@earendil-works/pi-ai/compat";
-import { clampThinkingLevel, createProvider, hasApi } from "@earendil-works/pi-ai/models";
+import { clampThinkingLevel, createProvider, getSupportedThinkingLevels, hasApi } from "@earendil-works/pi-ai/models";
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
 import type { ExtensionAPI, ExtensionContext, ExtensionVirtualModel } from "@earendil-works/pi-coding-agent";
 import { copilotOAuth } from "./auth.ts";
+import { DECISION_MODEL, registerAutoEffort, type AutoEffort } from "./effort.ts";
 import { createFusionRouter, FUSION_EFFORTS, type FusionEffort, type FusionRouter, type Route } from "./fusion.ts";
 import { COPILOT_HEADERS, dynamicHeaders, hasImages } from "./identity.ts";
 import { withinBodyLimit } from "./images.ts";
@@ -46,6 +47,7 @@ import { closeCopilotWebSocketSessions, copilotResponsesWebSocketFetch } from ".
 type CopilotApi = "openai-completions" | "openai-responses";
 
 type CatalogRoutes = {
+	availableClassifierModelIds: string[];
 	chatCompletionsModelIds: string[];
 	webSocketModelIds: string[];
 	// Per model ID, the reasoning_effort values Copilot accepts on Chat Completions.
@@ -100,6 +102,7 @@ const noRoutes: Routes = { chatCompletions: new Set(), webSocket: new Set() };
 
 export type CopilotCompatProvider = Provider<CopilotApi> & {
 	refreshModels: NonNullable<Provider<CopilotApi>["refreshModels"]>;
+	automaticLevels(model: Model<Api>): ModelThinkingLevel[];
 	fusionModels(): ReadonlyMap<string, Model<Api>>;
 	fusionModel(route: Route): Model<Api> | undefined;
 	fusionLimits(): FusionLimits;
@@ -116,7 +119,7 @@ export default function (pi: ExtensionAPI) {
 	});
 	const registerFusion = () => {
 		for (const { effort, router } of efforts) {
-			pi.registerVirtualModel(fusionModel(provider, router, limits, effort, savedLevel));
+			pi.registerVirtualModel(fusionModel(provider, router, limits, effort, savedLevel, auto));
 		}
 	};
 	// The level saved for a model with Ctrl+S in /thinking, read at each route so a change applies at once.
@@ -125,6 +128,7 @@ export default function (pi: ExtensionAPI) {
 		const level = pi.getSettings?.().modelThinkingLevels?.[`${model.provider}/${model.id}`];
 		return THINKING_LEVELS.find((known) => known === level);
 	};
+	const auto = registerAutoEffort(pi, provider, savedLevel);
 	let limits = provider.fusionLimits();
 	pi.registerProvider({
 		...provider,
@@ -145,6 +149,7 @@ export default function (pi: ExtensionAPI) {
 		for (const { router } of efforts) router.compacted(ctx.sessionManager.getSessionId());
 	});
 	pi.on("model_select", ({ model }, ctx) => {
+		auto.selected(model, ctx);
 		for (const { effort, router } of efforts) {
 			if (model.provider !== id || model.id !== effort.id) router.forget(ctx.sessionManager.getSessionId());
 		}
@@ -181,7 +186,8 @@ export default function (pi: ExtensionAPI) {
 		ctx.ui.setStatus(QUOTA_STATUS_KEY, ctx.ui.theme.fg(low ? "warning" : "dim", text));
 	};
 	// A new, resumed or forked session shows its own cost, or none yet.
-	pi.on("session_start", (_event, ctx) => {
+	pi.on("session_start", ({ reason }, ctx) => {
+		auto.start(reason, ctx);
 		active = undefined;
 		if (ctx.model?.provider === id) render(ctx);
 	});
@@ -204,6 +210,7 @@ export default function (pi: ExtensionAPI) {
 		render(ctx);
 	});
 	pi.on("message_end", ({ message }, ctx) => {
+		if (message.role === "user") return auto.user(message, ctx);
 		if (message.role !== "assistant" || message.provider !== id) return;
 		if (message.stopReason === "error" || message.stopReason === "aborted") return;
 		const usage = spend(ctx);
@@ -222,6 +229,10 @@ export function createCopilotCompatProvider(
 	if (!copilot) throw new Error("Built-in GitHub Copilot catalog is unavailable");
 
 	const catalog = copilot.getModels();
+	// The Decisions model is a classifier, never a chat entry or a Fusion candidate.
+	const decision = copilot.getAllModels?.().find((m) => m.type === "classifier" && m.id === DECISION_MODEL);
+	const classifier = decision?.type === "classifier" && decision.api === "openai-decisions" && copilot.classify
+		? { ...decision, provider: id } : undefined;
 	const known = new Set(catalog.map((model) => model.id));
 	// A sign-in turns on the policy of a model Pi knows, or of one Copilot lists on an endpoint this provider uses.
 	const builtinCosts = new Map(catalog.map((model) => [model.id, model.cost]));
@@ -240,13 +251,18 @@ export function createCopilotCompatProvider(
 	const convertedIds = new Set<string>();
 	const claudeIds = new Set<string>();
 	const responsesIds = new Set<string>();
-	// The levels of the credential last seen. A session resolves its model from the static catalog, which
-	// cannot know them, so each request applies them here.
-	let declared = new Map<string, ReadonlySet<string>>();
-	let lastAllowed: Routes = noRoutes;
-	const forRequest = <M extends Model<Api>>(model: M): M => {
+	// A request sees either the last published catalog or a newer credential resolved by Pi.
+	// Stage changes locally so that an abandoned refresh cannot enable the classifier.
+	const accessOf = (credential?: OAuthCredential) => ({
+		classifier: stringList(credential?.availableClassifierModelIds).includes(DECISION_MODEL),
+		declared: credential ? effortLevels(credential) : new Map<string, ReadonlySet<string>>(),
+		modelInfo: asRecord(credential?.modelInfo),
+		routes: credential ? allowedRoutes(credential) : noRoutes,
+	});
+	let access = accessOf();
+	const forRequest = <M extends Model<Api>>(model: M, catalog = access): M => {
 		if (!convertedIds.has(catalogId(model.id))) return model;
-		const levels = declared.get(catalogId(model.id));
+		const levels = catalog.declared.get(catalogId(model.id));
 		return levels ? withReasoningEffort(model, levels) : { ...model, reasoning: false };
 	};
 	// Chat Completions takes the Copilot model ID, and a Claude request may ask for the one-hour cache.
@@ -327,13 +343,11 @@ export function createCopilotCompatProvider(
 		return smallestLimits(reachable.length > 0 ? reachable : plainWebSocketModels(models));
 	};
 	let fusionLimits = fusionLimitsOf(current, undefined);
-	const allowedModels = <M extends Model<Api>>(models: readonly M[], credential: OAuthCredential): M[] => {
-		const allowed = allowedRoutes(credential);
-		declared = effortLevels(credential);
-		lastAllowed = allowed;
+	const allowedModels = <M extends Model<Api>>(models: readonly M[], next: typeof access): M[] => {
+		const allowed = next.routes;
 		return models.flatMap((model) => {
 			if (hasApi(model, "openai-completions")) {
-				return allowed.chatCompletions.has(catalogId(model.id)) ? [forRequest(model)] : [];
+				return allowed.chatCompletions.has(catalogId(model.id)) ? [forRequest(model, next)] : [];
 			}
 			return allowed.webSocket.has(catalogId(model.id)) ? [model] : [];
 		});
@@ -355,14 +369,12 @@ export function createCopilotCompatProvider(
 				refresh: (credential, signal) =>
 					safeOAuth(() => oauth.refresh(credential, signal), signal),
 				toAuth(credential) {
-					const allowed = allowedRoutes(credential);
-					if (allowed.chatCompletions.size === 0 && allowed.webSocket.size === 0) {
+					access = accessOf(credential);
+					if (access.routes.chatCompletions.size === 0 && access.routes.webSocket.size === 0) {
 						throw new Error(
 							"No verified Copilot Chat Completions or WebSocket models. Check access or sign in again.",
 						);
 					}
-					declared = effortLevels(credential);
-					lastAllowed = allowed;
 					return oauth.toAuth(credential);
 				},
 			},
@@ -370,7 +382,7 @@ export function createCopilotCompatProvider(
 		models: current,
 		filterModels(models, credential) {
 			if (credential?.type !== "oauth" || credential.expires <= Date.now()) return [];
-			return allowedModels(models, credential);
+			return allowedModels(models, accessOf(credential));
 		},
 		api: {
 			"openai-completions": {
@@ -416,27 +428,54 @@ export function createCopilotCompatProvider(
 	return {
 		...provider,
 		getModels: () => available,
-		getAllModels: () => available,
+		getAllModels: () => classifier && access.classifier ? [...available, classifier] : available,
+		async classify(model, context, options) {
+			// Auth resolution can renew the credential between lookup and dispatch.
+			if (classifier && access.classifier && model.provider === id && model.id === classifier.id &&
+				model.api === classifier.api && copilot.classify) {
+				return copilot.classify(model, context, options);
+			}
+			return {
+				api: model.api, provider: id, model: model.id, answers: {}, timestamp: Date.now(),
+				stopReason: "error", errorMessage: "Copilot Decisions is unavailable",
+			};
+		},
+		automaticLevels(model) {
+			if (model.provider !== id || !access.classifier) return [];
+			const wire = catalogId(model.id);
+			const route = hasApi(model, "openai-responses") ? access.routes.webSocket : access.routes.chatCompletions;
+			if (!route.has(wire)) return [];
+			// The wire ID can also back a converted chat entry. Its Chat Completions restrictions
+			// do not apply to the WebSocket model.
+			const request = hasApi(model, "openai-completions") ? forRequest(model) : model;
+			const efforts = stringList(asRecord(access.modelInfo?.[wire])?.efforts);
+			const selectable = getSupportedThinkingLevels(model);
+			return getSupportedThinkingLevels(request).filter((level) =>
+				selectable.includes(level) && efforts.includes(request.thinkingLevelMap?.[level] ?? level),
+			);
+		},
 		catalogModels: () => current,
 		async refreshModels(context) {
 			const next = modelsFor(catalogLimitsOf(context.credential));
 			const limits = fusionLimitsOf(next, context.credential);
 			const credential = context.credential;
-			const nextAvailable = credential?.type === "oauth" ? allowedModels(next, credential) : [];
+			const nextAccess = accessOf(credential?.type === "oauth" ? credential : undefined);
+			const nextAvailable = allowedModels(next, nextAccess);
 			await context.publish({
 				update: () => {
+					access = nextAccess;
 					current = next;
 					available = nextAvailable;
 					fusionLimits = limits;
 				},
 			});
 		},
-		fusionModels: () => routesOf(current, lastAllowed),
+		fusionModels: () => routesOf(current, access.routes),
 		// The credential's catalog is read at sign-in and refresh. When it does not list the routed model, the model
 		// /auto returns can still show that it takes the one API this provider has an entry for, as VS Code reads it.
 		fusionModel(route) {
 			const { modelId, endpoints } = route;
-			const allowed = routesOf(current, lastAllowed).get(modelId);
+			const allowed = routesOf(current, access.routes).get(modelId);
 			if (allowed || !endpoints || route.toolCalls === false) return allowed;
 			const listed = { chatCompletions: new Set<string>(), webSocket: new Set<string>() };
 			if (endpoints.includes("ws:/responses")) listed.webSocket.add(modelId);
@@ -455,6 +494,7 @@ function fusionModel(
 	limits: FusionLimits,
 	effort: FusionEffort,
 	savedLevel: (model: Model<Api>) => ModelThinkingLevel | undefined,
+	auto: AutoEffort,
 ): ExtensionVirtualModel {
 	const webSocket = plainWebSocketModels(provider.catalogModels());
 	return {
@@ -468,10 +508,10 @@ function fusionModel(
 			// The level saved for the routed model wins over the one selected for Fusion, as when that model is picked.
 			// Pi clamps the level again against its catalog entry, which for a converted model has Pi's built-in levels
 			// and not the ones Copilot declares, so the level is clamped here against the entry as a request sees it.
-			const routed = (model: Model<Api>) => ({
-				model,
-				thinkingLevel: clampThinkingLevel(model, savedLevel(model) ?? request.thinkingLevel),
-			});
+			const routed = async (model: Model<Api>) => {
+				const level = savedLevel(model) ?? await auto.routed(model, request, ctx) ?? request.thinkingLevel;
+				return { model, thinkingLevel: clampThinkingLevel(model, level) };
+			};
 			if (request.reason === "direct") {
 				const live = fusion.liveRoute(sessionId);
 				const model = (live && provider.fusionModel(live)) ?? request.previous?.model;
@@ -778,6 +818,7 @@ async function safeOAuth(getCredential: () => Promise<OAuthCredential>, signal: 
 
 function noCatalogRoutes(): CatalogRoutes {
 	return {
+		availableClassifierModelIds: [],
 		chatCompletionsModelIds: [],
 		webSocketModelIds: [],
 		reasoningEffortLevels: {},
@@ -825,10 +866,20 @@ function readCatalogRoutes(
 	const images = new Map<string, ImageLimits[string]>();
 	const info = new Map<string, ModelInfo[string]>();
 	const available = new Set(stringList(availableModelIds));
+	let decisions = false;
+	let denied = false;
 	const now = Date.now();
 	for (const raw of Array.isArray(data) ? data : []) {
 		const item = asRecord(raw);
 		if (!item || typeof item.id !== "string") continue;
+		if (item.id === DECISION_MODEL) {
+			const policy = asRecord(item.policy)?.state;
+			if (policy !== undefined && policy !== "enabled") denied = true;
+			if (asRecord(item.capabilities)?.type === "decisions" && stringList(item.supported_endpoints).includes("/v1/decisions")) {
+				decisions = true;
+			}
+			continue;
+		}
 		const supports = asRecord(asRecord(item.capabilities)?.supports);
 		if (asRecord(item.policy)?.state === "disabled" || supports?.tool_calls === false) {
 			// A contradictory duplicate cannot re-add a denied ID.
@@ -870,6 +921,7 @@ function readCatalogRoutes(
 		}
 	}
 	return {
+		availableClassifierModelIds: decisions && !denied ? [DECISION_MODEL] : [],
 		chatCompletionsModelIds: [...chatCompletions],
 		webSocketModelIds: [...webSocket],
 		reasoningEffortLevels: Object.fromEntries(efforts),

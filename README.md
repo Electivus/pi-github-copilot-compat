@@ -39,6 +39,7 @@ The credential stores the eligible IDs and these catalog fields.
 
 - which models advertise `/chat/completions` and not `/responses`;
 - which models advertise `ws:/responses`;
+- whether Copilot offers `gpt-6-luna-decisions` for [automatic effort](#automatic-reasoning-effort). It stays out of the chat picker.
 - which `reasoning_effort` values each Chat Completions model accepts;
 - each model's context sizes, as [Context size](#context-size) describes;
 - each model's output limit, as [Output limit and prices](#output-limit-and-prices) describes;
@@ -80,6 +81,24 @@ A credential created before version 0.2.0 has no levels stored. They appear afte
 Copilot does not return the reasoning text for every model, so Pi may show no thinking block even though the model reasoned and the tokens were counted.
 
 Copilot can send a `reasoning_opaque` value with a reply. Later requests send that value back with the reply.
+
+### Automatic reasoning effort
+
+Automatic effort is **off by default**. Select a model from `github-copilot-compat` and run `/copilot-effort auto` while Pi is idle. Use `/copilot-effort status` to check it and `/copilot-effort off` to stop. You can also opt in when starting Pi.
+
+```bash
+pi --model github-copilot-compat/gpt-6-luna-ws --copilot-auto-effort
+```
+
+The setting lasts for the current model in the current session. Changing the model or the thinking level turns it off. An explicit `--thinking` or `--model …:level` takes precedence over the startup flag. A per-model level saved in `/thinking` or specified in the model scope also takes precedence. The extension leaves your configured defaults alone. On a direct model it restores the session level when the agent settles. Each assistant message records the level Pi used.
+
+**What leaves Pi.** For each eligible user request the extension sends up to 4,000 UTF-16 code units of the current user text, after Pi's expansions, to Copilot's `gpt-6-luna-decisions`. It sends no earlier messages, system prompt, separate image parts or tool results to the classifier. The extra request can add latency and may cost credits. The extension only adds costs Copilot reports for assistant replies to the session total.
+
+The extension asks for a score from 0 (`low`) to 2 (`high`), with `medium` at 1. It picks the nearest level both Pi and the account support. A score less than 0.75 away from the previous automatic level on that model keeps that level. For example, a score of 0.74 keeps `low` and 0.75 moves it to `medium` if supported. Higher levels such as `xhigh` and `max` are still available manually where supported. Tools, retries and short confirmations such as “continue” keep the previous choice without another classification. A failed decision or a five-second timeout falls back to the last valid choice on this model or the session level.
+
+The account catalog must list the classifier at `/v1/decisions` and at least two of the three levels for the target model. Older logins pick up the new catalog field at the next successful renewal or login. Both Chat Completions and WebSocket models qualify. On `fusion` and `fusion-high` the extension checks the model chosen by Copilot before deciding its effort. Automatic effort leaves model selection to the existing router.
+
+**Changing effort can cost a cache hit.** On December 12, 2026, with Copilot Business, Pi 1.10.0 and short cache retention, I ran one synthetic conversation per entry. At the first automatic switch from `low` to `high`, Pi reported 6,669 cached input tokens on `gpt-6-luna-ws`, 6,715 on `claude-haiku-5.5` and zero on `gpt-5.6-luna-ws`. The preceding `low` turn on `gpt-5.6-luna-ws` had read 6,651 tokens. All three replies completed. The option works even when a change loses cached input.
 
 ### Thinking level on WebSocket models
 

@@ -93,6 +93,8 @@ test("the picker list skips disabled models and models without tools, and only k
 		{ id: "ask", model_picker_enabled: true, policy: { state: "unconfigured" } },
 		{ id: "unknown-model", model_picker_enabled: true, policy: { state: "unconfigured" } },
 		{ id: "unpicked", model_picker_enabled: false, policy: { state: "unconfigured" } },
+		{ id: "decide", model_picker_enabled: true, capabilities: { type: "decisions" }, policy: { state: "unconfigured" } },
+		{ id: "ready", model_picker_enabled: true, capabilities: { type: "decisions" }, policy: { state: "enabled" } },
 	];
 	const knows = (item: Record<string, unknown>) => item.id !== "unknown-model";
 	assert.deepEqual(readAccountModels({ data }, false, knows), {

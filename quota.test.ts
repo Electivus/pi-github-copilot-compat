@@ -134,6 +134,9 @@ test("a Chat Completions error names what to do for the status Copilot answered"
 test("the footer shows the allowance of this provider's replies and clears on another provider", () => {
 	const handlers = new Map<string, (event: unknown, ctx: unknown) => void>();
 	const pi = {
+		registerFlag() {},
+		registerCommand() {},
+		getFlag: () => false,
 		registerProvider() {},
 		registerVirtualModel() {},
 		on(name: string, handler: (event: unknown, ctx: unknown) => void) {
@@ -203,6 +206,9 @@ test("an account without a fixed allowance sees what each session's replies cost
 		appendEntry(customType: string, data: unknown) {
 			entries.push({ type: "custom", customType, data });
 		},
+		registerFlag() {},
+		registerCommand() {},
+		getFlag: () => false,
 		registerProvider() {},
 		registerVirtualModel() {},
 		on(name: string, handler: (event: unknown, ctx: unknown) => void) {
@@ -236,6 +242,9 @@ test("an account without a fixed allowance sees what each session's replies cost
 test("a session without a reported allowance or cost clears the line", () => {
 	const handlers = new Map<string, (event: unknown, ctx: unknown) => void>();
 	const pi = {
+		registerFlag() {},
+		registerCommand() {},
+		getFlag: () => false,
 		registerProvider() {},
 		registerVirtualModel() {},
 		on(name: string, handler: (event: unknown, ctx: unknown) => void) {
@@ -261,6 +270,9 @@ const wsApi = "openai-responses";
 function usageHarness(entries: unknown[], failWrite = false) {
 	const handlers = new Map<string, (event: unknown, ctx: unknown) => void>();
 	extension({
+		registerFlag() {},
+		registerCommand() {},
+		getFlag: () => false,
 		registerProvider() {},
 		registerVirtualModel() {},
 		on(name: string, handler: (event: unknown, ctx: unknown) => void) {

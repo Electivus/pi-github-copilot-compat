@@ -261,7 +261,8 @@ export function readAccountModels(
 		const item = asRecord(raw);
 		if (!item || typeof item.id !== "string") return [];
 		const policy = asRecord(item.policy)?.state;
-		if (policy === "disabled" || asRecord(asRecord(item.capabilities)?.supports)?.tool_calls === false) {
+		const capabilities = asRecord(item.capabilities);
+		if (capabilities?.type === "decisions" || policy === "disabled" || asRecord(capabilities?.supports)?.tool_calls === false) {
 			denied.add(item.id);
 			return [];
 		}

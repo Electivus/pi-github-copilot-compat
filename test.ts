@@ -1843,3 +1843,64 @@ test("after a refresh the provider lists only the entries the credential allows,
 	await models.refresh({ allowNetwork: false });
 	assert.deepEqual(provider.getModels(), []);
 });
+
+test("Decisions requires a matching catalog row, stays out of chat, and follows refresh and denial", async (t) => {
+	const { provider, credentials, models } = setup();
+	const decision = "gpt-6-luna-decisions";
+	const row = {
+		id: decision, model_picker_enabled: false, capabilities: { type: "decisions" },
+		supported_endpoints: ["/v1/decisions"],
+	};
+	const chat = {
+		...modelEntry(websocketOnly, ["ws:/responses"]), name: "Astra",
+		capabilities: { supports: { reasoning_effort: ["low", "high"] } },
+	};
+	let rows: unknown[] = [row];
+	const urls: string[] = [];
+	t.mock.method(globalThis, "fetch", async (input: FetchInput, init?: RequestInit) => {
+		const request = new Request(input, init);
+		urls.push(new URL(request.url).pathname);
+		if (request.url.endsWith("/token")) return tokenResponse(token);
+		assert.equal(request.url, `https://${catalogHost}/meta`);
+		return Response.json({ models: { data: [chat, ...rows] } });
+	});
+	const oauth = provider.auth.oauth!;
+	const renew = async () => {
+		const fresh = await oauth.refresh(fakeCredential(), AbortSignal.timeout(5000));
+		await credentials.modify(provider.id, async () => fresh);
+		await models.refresh({ allowNetwork: false });
+		assert.equal(urls.splice(0).length, 2);
+		assert.equal(models.getModel(provider.id, decision), undefined);
+		assert.equal((await models.getAvailable(provider.id)).some((m) => m.id === decision), false);
+		assert.equal(provider.fusionModels().has(decision), false);
+		return (await models.getAvailableOfType("classifier", provider.id)).map((m) => m.id);
+	};
+	assert.deepEqual(await renew(), [decision]);
+	const ws = models.getModel(provider.id, websocketAlias)!;
+	assert.deepEqual(provider.automaticLevels(ws), ["low", "high"]);
+	assert.deepEqual(provider.automaticLevels(models.getModel(provider.id, `${websocketAlias}-long`)!), ["low", "high"]);
+	const disabled = { ...row, policy: { state: "disabled" } };
+	for (const unavailable of [
+		[], [disabled, row], [row, disabled], [{ ...row, policy: { state: "unconfigured" } }],
+		[{ ...row, supported_endpoints: ["/v1/systemone"] }], [{ ...row, capabilities: { type: "chat" } }],
+	]) {
+		rows = unavailable;
+		assert.deepEqual(await renew(), []);
+		assert.deepEqual(provider.automaticLevels(ws), []);
+	}
+	rows = [row];
+	assert.deepEqual(await renew(), [decision]);
+	await credentials.delete(provider.id);
+	await models.refresh({ allowNetwork: false });
+	assert.equal(models.getModelOfType("classifier", provider.id, decision), undefined);
+});
+
+test("an abandoned catalog publication cannot make a classifier available", async () => {
+	const { provider } = setup();
+	const credential = fakeCredential({ availableClassifierModelIds: ["gpt-6-luna-decisions"] });
+	await provider.refreshModels({
+		credential, signal: AbortSignal.timeout(5000), allowNetwork: false, publish: async () => false,
+	});
+	assert.ok(provider.getAllModels);
+	assert.ok(!provider.getAllModels().some((model) => model.type === "classifier"));
+});
