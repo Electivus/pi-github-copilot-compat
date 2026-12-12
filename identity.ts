@@ -1,4 +1,4 @@
-// How this provider presents itself to Copilot. Every request to Copilot (the token mint, /models, /auto, Chat
+// How this provider presents itself to Copilot. Every request to Copilot (the token mint, catalog, /auto, Chat
 // Completions and the WebSocket handshake) carries these headers.
 
 import type { ProviderHeaders, TranscriptContext } from "@earendil-works/pi-ai";
