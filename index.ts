@@ -526,7 +526,7 @@ function fusionModel(
 			// Pi clamps the level again against its catalog entry, which for a converted model has Pi's built-in levels
 			// and not the ones Copilot declares, so the level is clamped here against the entry as a request sees it.
 			const routed = async (model: Model<Api>) => {
-				const level = savedLevel(model) ?? await decision?.level(model) ?? request.thinkingLevel;
+				const level = await decision?.level(model) ?? savedLevel(model) ?? request.thinkingLevel;
 				return { model, thinkingLevel: clampThinkingLevel(model, level) };
 			};
 			if (request.reason === "direct") {

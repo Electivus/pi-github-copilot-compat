@@ -472,7 +472,10 @@ export function registerAutoEffort(
 				level(model: Target) {
 					if (state !== active(ctx) || fixed(request.model, ctx)) return undefined;
 					const pinned = fixed(model, ctx);
-					if (pinned) return pinned;
+					if (pinned) {
+						show(ctx, "Copilot effort: auto");
+						return pinned;
+					}
 					if (request.reason === "user") return decision?.choose(model);
 					if (request.reason === "continuation" && state.work?.model.id === model.id) return state.work.level;
 					const prior = request.failed ?? request.previous;
