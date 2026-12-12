@@ -333,11 +333,17 @@ export function registerAutoEffort(
 		if (current.length < 2) return undefined;
 		const level = score === undefined ? undefined : effortForScore(score, current, previous);
 		const chosen = level ?? (previous && current.includes(previous) ? previous : undefined);
+		const lastLevel = state.previous?.level;
 		if (chosen) {
 			state.previous = { model: model.id, level: chosen };
 			state.work = { model, level: chosen, rounds: 0, failures: 0 };
 		}
-		show(ctx, `Copilot effort: auto · ${chosen ?? "default"}${level ? "" : " (fallback)"}`);
+		let decision = `${chosen ?? "default"} (fallback)`;
+		if (level) {
+			decision = level;
+			if (lastLevel) decision = lastLevel === level ? `${level} (kept)` : `${lastLevel} → ${level}`;
+		}
+		show(ctx, `Copilot effort: auto · ${decision}`);
 		return chosen;
 	}
 

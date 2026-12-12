@@ -110,6 +110,8 @@ export type CopilotCompatProvider = Provider<CopilotApi> & {
 	catalogModels(): readonly Model<Api>[];
 };
 
+const FUSION_STATUS = "copilot-fusion";
+
 export default function (pi: ExtensionAPI) {
 	// One router per Fusion effort. Selecting one effort ends the other's route, so at most one holds a session.
 	const efforts = FUSION_EFFORTS.map((effort) => ({ effort, router: createFusionRouter(effort.tier) }));
@@ -142,12 +144,26 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 	registerFusion();
+	pi.registerCommand("copilot-reroute", {
+		description: "Ask Fusion to choose a model again on the next user request",
+		async handler(args, ctx) {
+			if (args.trim()) return ctx.ui.notify("Usage: /copilot-reroute", "warning");
+			const selected = efforts.find(({ effort }) => effort.id === ctx.model?.id);
+			if (!selected || ctx.model?.provider !== id) return ctx.ui.notify("Select a Copilot Fusion model first.", "warning");
+			if (!ctx.isIdle()) return ctx.ui.notify("Wait until Pi is idle to request a new model.", "warning");
+			selected.router.requestSelection(ctx.sessionManager.getSessionId());
+			ctx.ui.notify("Fusion will choose again on the next user request.", "info");
+		},
+	});
 	// A `-ws` model keeps its socket between requests of a session. Pi closes it when the session ends.
 	registerSessionResourceCleanup(closeCopilotWebSocketSessions);
 	pi.on("session_compact", (_event, ctx) => {
 		for (const { router } of efforts) router.compacted(ctx.sessionManager.getSessionId());
 	});
-	pi.on("model_select", ({ model }, ctx) => {
+	pi.on("model_select", ({ model, previousModel }, ctx) => {
+		if (ctx.hasUI && previousModel?.provider === id && previousModel.api === "pi-virtual") {
+			ctx.ui.setStatus(FUSION_STATUS, undefined);
+		}
 		auto.selected(model, ctx);
 		for (const { effort, router } of efforts) {
 			if (model.provider !== id || model.id !== effort.id) router.forget(ctx.sessionManager.getSessionId());
@@ -187,6 +203,7 @@ export default function (pi: ExtensionAPI) {
 	// A new, resumed or forked session shows its own cost, or none yet.
 	pi.on("session_start", ({ reason }, ctx) => {
 		active = undefined;
+		if (ctx.hasUI && ctx.model?.provider === id && ctx.model.api === "pi-virtual") ctx.ui.setStatus(FUSION_STATUS, undefined);
 		if (ctx.model?.provider === id) render(ctx);
 		return auto.start(reason, ctx);
 	});
@@ -530,6 +547,7 @@ function fusionModel(
 				const users = ctx.sessionManager.buildSessionProjection?.().messages.filter((m) => m.role === "user");
 				return users?.length ? users : request.messages;
 			};
+			const previous = fusion.liveRoute(sessionId)?.modelId;
 			const chosen = await fusion.route({
 				sessionId,
 				origin: auth.baseUrl ?? sample.baseUrl,
@@ -543,6 +561,11 @@ function fusionModel(
 			});
 			const model = provider.fusionModel(chosen);
 			if (!model) throw new Error("Copilot Fusion routed the session to a model this credential no longer allows");
+			if (ctx.hasUI && request.reason === "user" && ctx.model?.provider === id && ctx.model.id === effort.id) {
+				const current = chosen.modelId;
+				const result = !previous ? current : previous === current ? `${current} (kept)` : `${previous} → ${current}`;
+				ctx.ui.setStatus(FUSION_STATUS, `Fusion: ${result}`);
+			}
 			return routed(model);
 		},
 	};
