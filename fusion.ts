@@ -38,7 +38,7 @@ export type RoutingRequest = {
 	sessionId: string;
 	origin: string;
 	headers: Record<string, string>;
-	messages: readonly Message[];
+	messages: () => readonly Message[];
 	userTurn: boolean;
 	hasImage: boolean;
 	reachable: (route: Route) => boolean;
@@ -175,7 +175,7 @@ async function select({ origin, headers, messages, hasImage, signal }: RoutingRe
 			method: "POST",
 			headers: { ...headers, "Content-Type": "application/json", "X-GitHub-Api-Version": "2026-09-21" },
 			body: JSON.stringify({
-				prompt: routingPrompt(messages, drift),
+				prompt: routingPrompt(messages(), drift),
 				multi_turn: drift && {
 					routing_intent: "drift_check",
 					turns_since_anchor: drift.turns,

@@ -68,6 +68,7 @@ async function sessionFixture(t: TestContext, opts: {
 	saved?: Record<string, ModelThinkingLevel>;
 	args?: string[];
 	template?: string;
+	routeReply?: () => Response;
 	read?: boolean;
 	retry?: boolean;
 	agentDir?: string;
@@ -114,6 +115,7 @@ async function sessionFixture(t: TestContext, opts: {
 			}
 			case "/auto":
 				routes.push((await request.json()).prompt);
+				if (opts.routeReply) return opts.routeReply();
 				return Response.json({
 					selected_model: { id: claude }, session_token: "fake-fusion", expires_at: Date.now() / 1000 + 3600,
 				});
@@ -501,6 +503,25 @@ test("a classifier error falls back to the selected level, then to the last vali
 	for (let n = 0; n < 6; n++) await prompt(`Task ${n}`);
 	assert.deepEqual(sent, ["high", "low", "low", "low", "low", "medium"]);
 	assert.equal(requests.length, 6);
+});
+
+test("Fusion history excludes extension messages that Pi presents as user text to the chat model", async (t) => {
+	const scores = { reasoning: 0.25, debugging: 0.25, code_gen: 0.25, tool_use: 0.25 };
+	const { session, prompt, routes } = await sessionFixture(t, {
+		modelId: "fusion",
+		routeReply: () => Response.json({
+			selected_model: { id: claude }, session_token: "fake", expires_at: Date.now() / 1000 + 3600,
+			multi_turn_mode: "model_cards", hydra_scores: scores,
+			multi_turn: {
+				enabled: true, initial_skip: 1, anchor_skip: 0, max_skip: 4, backoff_coefficient: 2,
+				context_window: 2, escalate_threshold: 2, sigma: scores,
+			},
+		}),
+	});
+	await prompt("Explain the queue");
+	await session.sendCustomMessage({ customType: "fixture", content: "extension note", display: false });
+	await prompt("Now test it");
+	assert.deepEqual(routes, ["Explain the queue", "Explain the queue\n\nNow test it"]);
 });
 
 test("a question after a long expansion reaches both Fusion and Decisions without changing the chat", async (t) => {
