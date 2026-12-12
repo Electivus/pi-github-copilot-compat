@@ -7,7 +7,9 @@ import { InMemoryCredentialStore, type ModelThinkingLevel, type OAuthCredential 
 import {
 	createAgentSessionFromServices,
 	createAgentSessionServices,
+	createEventBus,
 	ModelRuntime,
+	parseArgs,
 	SessionManager,
 	SettingsManager,
 } from "@earendil-works/pi-coding-agent";
@@ -62,9 +64,12 @@ async function sessionFixture(t: TestContext, opts: {
 	credential?: OAuthCredential;
 	modelId?: string;
 	saved?: Record<string, ModelThinkingLevel>;
+	args?: string[];
 	read?: boolean;
 	retry?: boolean;
 } = {}) {
+	const cli = opts.args && parseArgs(opts.args);
+	if (opts.args) t.mock.property(process, "argv", [...process.argv.slice(0, 2), ...opts.args]);
 	const root = mkdtempSync(join(tmpdir(), "pi-auto-effort-"));
 	writeFileSync(join(root, "example.txt"), "read the test fixture");
 	t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -113,12 +118,15 @@ async function sessionFixture(t: TestContext, opts: {
 		modelThinkingLevels: opts.saved,
 		retry: { enabled: !!opts.retry, maxRetries: 1, baseDelayMs: 1 },
 	});
+	const eventBus = createEventBus();
 	const services = await createAgentSessionServices({
 		cwd: root,
 		agentDir: join(root, "agent"),
 		modelRuntime,
 		settingsManager,
+		extensionFlagValues: cli?.unknownFlags,
 		resourceLoaderOptions: {
+			eventBus,
 			extensionFactories: [
 				// Delivery to the provider can be asynchronous even though setThinkingLevel is synchronous.
 				{ name: "earlier", factory: (pi) => { pi.on("thinking_level_select", async () => {}); } },
@@ -130,7 +138,8 @@ async function sessionFixture(t: TestContext, opts: {
 	const model = modelRuntime.getModel(id, opts.modelId ?? claude);
 	assert.ok(model);
 	const { session } = await createAgentSessionFromServices({
-		services, sessionManager: SessionManager.inMemory(root), model, tools: opts.read ? ["read"] : [],
+		services, sessionManager: SessionManager.inMemory(root), model, thinkingLevel: cli?.thinking,
+		tools: opts.read ? ["read"] : [],
 	});
 	t.after(() => session.dispose());
 	await session.bindExtensions({ mode: "print", onError: (error) => errors.push(error.error) });
@@ -138,8 +147,73 @@ async function sessionFixture(t: TestContext, opts: {
 		await session.prompt(text);
 		assert.deepEqual(errors, []);
 	};
-	return { session, prompt, settingsManager, requests, answers, sent, credentials, modelRuntime };
+	const queryAutoEffort = (modelId = claude, sessionId = session.sessionId) => {
+		let enabled: boolean | undefined;
+		eventBus.emit(`${id}:query-auto-effort`, { sessionId, modelId, reply: (value: boolean) => { enabled = value; } });
+		assert.deepEqual(errors, []);
+		return enabled;
+	};
+	return { session, prompt, queryAutoEffort, settingsManager, requests, answers, sent, credentials, modelRuntime };
 }
+
+test("the effort query replies synchronously for the active parent session and eligible child models", async (t) => {
+	const { prompt, queryAutoEffort, requests, session } = await sessionFixture(t);
+	assert.equal(queryAutoEffort(), false);
+	await prompt("/copilot-effort auto");
+	for (const modelId of [claude, `${luna}-ws`, "fusion", "fusion-high"]) {
+		assert.equal(queryAutoEffort(modelId), true, modelId);
+	}
+	for (const modelId of ["unknown", DECISION_MODEL, `github-copilot/${claude}`]) {
+		assert.equal(queryAutoEffort(modelId), false, modelId);
+	}
+	assert.equal(queryAutoEffort(claude, `${session.sessionId}-other`), false);
+	await prompt("/copilot-effort off");
+	assert.equal(queryAutoEffort(), false);
+	assert.deepEqual(requests, []);
+});
+
+test("the effort query recognizes the CLI opt-in and honors explicit CLI thinking", async (t) => {
+	for (const explicit of [false, true]) {
+		await t.test(explicit ? "explicit thinking" : "auto only", async (t) => {
+			const { prompt, queryAutoEffort, requests, answers, sent } = await sessionFixture(t, {
+				args: explicit ? ["--copilot-auto-effort", "--thinking", "high"] : ["--copilot-auto-effort"],
+			});
+			assert.equal(queryAutoEffort(), !explicit);
+			if (!explicit) answers.push(() => decision(0));
+			await prompt("Find the current branch");
+			assert.deepEqual(sent, [explicit ? "high" : "low"]);
+			assert.equal(requests.length, explicit ? 0 : 1);
+		});
+	}
+});
+
+test("the effort query honors live saved and scoped levels on the requested child model", async (t) => {
+	const targetId = `${luna}-ws`;
+	const { prompt, queryAutoEffort, session, settingsManager, modelRuntime } = await sessionFixture(t);
+	const target = modelRuntime.getModel(id, targetId);
+	assert.ok(target);
+	await prompt("/copilot-effort auto");
+	assert.equal(queryAutoEffort(targetId), true);
+	session.setScopedModels([{ model: target, thinkingLevel: "off" }]);
+	assert.equal(queryAutoEffort(targetId), false);
+	assert.equal(queryAutoEffort(), true);
+	session.setScopedModels([{ model: target }]);
+	assert.equal(queryAutoEffort(targetId), true);
+	settingsManager.setModelThinkingLevel(id, targetId, "medium");
+	assert.equal(queryAutoEffort(targetId), false);
+	assert.equal(queryAutoEffort(), true);
+});
+
+test("the effort query rejects a child model with only one automatic level", async (t) => {
+	const { prompt, queryAutoEffort } = await sessionFixture(t, {
+		credential: account({
+			modelInfo: { [claude]: { name: "Haiku", efforts: [...levels] }, [luna]: { name: "Luna", efforts: ["high"] } },
+		}),
+	});
+	await prompt("/copilot-effort auto");
+	assert.equal(queryAutoEffort(), true);
+	assert.equal(queryAutoEffort(`${luna}-ws`), false);
+});
 
 test("a Pi session opts in, dispatches and records the chosen level, and restores the manual setting", async (t) => {
 	const { session, prompt, settingsManager, requests, answers, sent } = await sessionFixture(t);
@@ -164,7 +238,7 @@ test("a Pi session opts in, dispatches and records the chosen level, and restore
 });
 
 test("a manual change, even while a decision is pending, wins and disarms auto", async (t) => {
-	const { session, prompt, requests, answers, sent } = await sessionFixture(t);
+	const { session, prompt, queryAutoEffort, requests, answers, sent } = await sessionFixture(t);
 	await prompt("/copilot-effort auto");
 	const started = Promise.withResolvers<void>();
 	const reply = Promise.withResolvers<Response>();
@@ -177,6 +251,7 @@ test("a manual change, even while a decision is pending, wins and disarms auto",
 	session.setThinkingLevel("medium");
 	reply.resolve(decision(0));
 	await running;
+	assert.equal(queryAutoEffort(), false);
 	await prompt("Do more");
 	assert.deepEqual(sent, ["medium", "medium"]);
 	assert.equal(session.thinkingLevel, "medium");
@@ -184,12 +259,13 @@ test("a manual change, even while a decision is pending, wins and disarms auto",
 });
 
 test("switching away and back does not re-enable automatic effort", async (t) => {
-	const { session, prompt, requests, answers, sent, modelRuntime } = await sessionFixture(t);
+	const { session, prompt, queryAutoEffort, requests, answers, sent, modelRuntime } = await sessionFixture(t);
 	await prompt("/copilot-effort auto");
 	answers.push(() => decision(0));
 	await prompt("Show the branch");
 	await session.setModel(modelRuntime.getModel(id, "fusion")!);
 	await session.setModel(modelRuntime.getModel(id, claude)!);
+	assert.equal(queryAutoEffort(), false);
 	await prompt("Next question");
 	assert.deepEqual(sent, ["low", "high"]);
 	assert.equal(requests.length, 1);
@@ -225,8 +301,9 @@ test("a sole level, old login or revoked decision model makes no classification 
 		["revoked", { availableClassifierModelIds: [] }],
 	] as const) {
 		await t.test(label, async (t) => {
-			const { prompt, requests, sent } = await sessionFixture(t, { credential: account(extra) });
+			const { prompt, queryAutoEffort, requests, sent } = await sessionFixture(t, { credential: account(extra) });
 			await prompt("/copilot-effort auto");
+			assert.equal(queryAutoEffort(), false);
 			await prompt("Check the answer");
 			assert.deepEqual(requests, []);
 			assert.deepEqual(sent, ["high"]);
@@ -281,11 +358,13 @@ test("automatic effort on a converted model respects the credential on both path
 });
 
 test("a credential change between classifier lookup and dispatch cannot send the prompt", async (t) => {
-	const { prompt, requests, answers, sent, credentials } = await sessionFixture(t);
+	const { prompt, queryAutoEffort, requests, answers, sent, credentials } = await sessionFixture(t);
 	await prompt("/copilot-effort auto");
+	assert.equal(queryAutoEffort(), true);
 	answers.push(() => decision(0));
 	await credentials.modify(id, async () => account({ availableClassifierModelIds: [] }));
 	await prompt("Test the fallback");
+	assert.equal(queryAutoEffort(), false);
 	assert.deepEqual(requests, []);
 	assert.deepEqual(sent, ["high"]);
 });

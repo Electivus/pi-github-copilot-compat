@@ -66,6 +66,7 @@ async function classify(ctx: ExtensionContext, provider: string, text: string, s
 type Selection = {
 	session: string;
 	model: string;
+	ctx: ExtensionContext;
 	controller: AbortController;
 	changes: { from: ModelThinkingLevel; to: ModelThinkingLevel }[];
 	previous?: { model: string; level: Level };
@@ -117,19 +118,34 @@ export function registerAutoEffort(
 		state.temporary = undefined;
 		if (pi.getThinkingLevel() === applied) setLevel(state, original);
 	};
-	const enable = (ctx: ExtensionContext) => {
-		const model = ctx.model;
-		if (!model || model.provider !== provider.id) return "Select a Copilot compatibility model first.";
+	const ineligibleReason = (model: Target, ctx: ExtensionContext) => {
 		if (fixed(model, ctx)) return "A saved or scoped thinking level takes precedence.";
 		if (!ctx.modelRegistry.findOfType?.("classifier", provider.id, DECISION_MODEL)) {
 			return "Copilot Decisions is unavailable. Check your account or renew the Copilot login.";
 		}
 		const fusion = model.api === "pi-virtual" && FUSION_EFFORTS.some(({ id }) => model.id === id);
 		if (!fusion && levels(model).length < 2) return "This model has no choice of automatic levels.";
-		selection = { session: ctx.sessionManager.getSessionId(), model: model.id, changes: [], controller: new AbortController() };
+		return undefined;
+	};
+	const enable = (ctx: ExtensionContext) => {
+		const model = ctx.model;
+		if (!model || model.provider !== provider.id) return "Select a Copilot compatibility model first.";
+		const reason = ineligibleReason(model, ctx);
+		if (reason) return reason;
+		selection = { session: ctx.sessionManager.getSessionId(), model: model.id, ctx, changes: [], controller: new AbortController() };
 		show(ctx, "Copilot effort: auto");
 		return undefined;
 	};
+	pi.events?.on("github-copilot-compat:query-auto-effort", (data) => {
+		if (!data || typeof data !== "object" || !("sessionId" in data) || !("modelId" in data) || !("reply" in data)) return;
+		const { sessionId, modelId, reply } = data;
+		if (typeof sessionId !== "string" || typeof modelId !== "string" || typeof reply !== "function") return;
+		const current = selection;
+		if (!current || current.session !== sessionId || !active(current.ctx)) return reply(false);
+		const { ctx } = current;
+		const model = ctx.modelRegistry.find(provider.id, modelId);
+		reply(model !== undefined && ineligibleReason(model, ctx) === undefined);
+	});
 	pi.registerFlag(FLAG, {
 		type: "boolean",
 		description: "Let Copilot classify user text for low, medium or high effort on the initial model (may use credits)",
