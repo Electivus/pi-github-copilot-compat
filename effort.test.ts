@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -67,6 +67,7 @@ async function sessionFixture(t: TestContext, opts: {
 	modelId?: string;
 	saved?: Record<string, ModelThinkingLevel>;
 	args?: string[];
+	template?: string;
 	read?: boolean;
 	retry?: boolean;
 	agentDir?: string;
@@ -87,6 +88,12 @@ async function sessionFixture(t: TestContext, opts: {
 	t.after(() => rmSync(root, { recursive: true, force: true }));
 	const credentials = new InMemoryCredentialStore();
 	await credentials.modify(id, async () => opts.credential ?? account());
+	if (opts.template) {
+		mkdirSync(join(agentDir, "prompts"), { recursive: true });
+		writeFileSync(join(agentDir, "prompts", "example.md"), opts.template);
+	}
+	const routes: string[] = [];
+	const chats: string[] = [];
 	const requests: string[] = [];
 	const answers: ((request: Request) => Response | Promise<Response>)[] = [];
 	const sent: (string | undefined)[] = [];
@@ -106,11 +113,13 @@ async function sessionFixture(t: TestContext, opts: {
 				return answer(request);
 			}
 			case "/auto":
+				routes.push((await request.json()).prompt);
 				return Response.json({
 					selected_model: { id: claude }, session_token: "fake-fusion", expires_at: Date.now() / 1000 + 3600,
 				});
 			case "/chat/completions": {
 				const body = await request.json();
+				chats.push(body.messages.findLast((m: { role: string }) => m.role === "user").content[0].text);
 				sent.push(body.reasoning_effort);
 				if (opts.retry && sent.length === 1) return new Response("busy", { status: 503 });
 				const read = opts.read && sent.length === 1;
@@ -145,7 +154,7 @@ async function sessionFixture(t: TestContext, opts: {
 				{ name: "earlier", factory: (pi) => { pi.on("thinking_level_select", async (event) => opts.delayThinking?.(event)); } },
 				{ name: "copilot", factory: extension },
 			],
-			noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
+			noExtensions: true, noSkills: true, noPromptTemplates: !opts.template, noThemes: true, noContextFiles: true,
 		},
 	});
 	const model = modelRuntime.getModel(id, opts.modelId ?? claude);
@@ -170,7 +179,7 @@ async function sessionFixture(t: TestContext, opts: {
 		assert.deepEqual(errors, []);
 		return enabled;
 	};
-	return { session, prompt, queryAutoEffort, settingsManager, requests, answers, sent, credentials, modelRuntime, notifications };
+	return { session, prompt, routes, chats, queryAutoEffort, settingsManager, requests, answers, sent, credentials, modelRuntime, notifications };
 }
 
 test("the effort query replies synchronously for the active parent session and eligible child models", async (t) => {
@@ -492,6 +501,27 @@ test("a classifier error falls back to the selected level, then to the last vali
 	for (let n = 0; n < 6; n++) await prompt(`Task ${n}`);
 	assert.deepEqual(sent, ["high", "low", "low", "low", "low", "medium"]);
 	assert.equal(requests.length, 6);
+});
+
+test("a question after a long expansion reaches both Fusion and Decisions without changing the chat", async (t) => {
+	const question = "Where is the queue flushed?";
+	const prefix = "Read the examples. ".repeat(300);
+	for (const kind of ["skill", "template"]) {
+		await t.test(kind, async (t) => {
+			const template = kind === "template" ? prefix + "\n\n$@" : undefined;
+			const { prompt, routes, requests, answers, chats } = await sessionFixture(t, { modelId: "fusion", template });
+			await prompt("/copilot-effort auto");
+			answers.push(() => decision(1));
+			const skill = `<skill name="example" location="example.md">\n${prefix}\n</skill>\n\n${question}`;
+			await prompt(template ? `/example ${question}` : skill);
+			const classified = JSON.parse(requests[0]).request;
+			assert.ok(routes[0].endsWith(question), "router missed the question");
+			assert.ok(classified.endsWith(question), "classifier missed the question");
+			assert.ok(Array.from(routes[0]).length <= 2_000);
+			assert.ok(classified.length <= 4_000);
+			assert.equal(chats[0], template ? prefix + "\n\n" + question : skill);
+		});
+	}
 });
 
 test("the classifier sees only the bounded current text, never previous messages", async (t) => {
