@@ -425,9 +425,6 @@ export function registerAutoEffort(
 			observed.level = pi.getThinkingLevel?.();
 			changes.length = 0;
 			overridden = (reason === "startup" || reason === "reload") && explicitThinking(process.argv.slice(2));
-			if (overridden) return;
-			const flag = reason === "startup" && pi.getFlag(FLAG);
-			if (!flag && !readDefault(ctx)) return;
 			if (reason === "reload" && ctx.model?.id && ctx.model.provider === provider.id &&
 				!ctx.modelRegistry.findOfType?.("classifier", provider.id, DECISION_MODEL)) {
 				// Pi registers the new provider during reload before its catalog refresh completes.
@@ -438,6 +435,8 @@ export function registerAutoEffort(
 				}
 			}
 			if (overridden) return;
+			const flag = reason === "startup" && pi.getFlag(FLAG);
+			if (!flag && !readDefault(ctx)) return;
 			const reasonDisabled = enable(ctx);
 			if (flag && reasonDisabled) warn(ctx, `Copilot automatic effort is off. ${reasonDisabled}`);
 		},
