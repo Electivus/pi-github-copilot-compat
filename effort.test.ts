@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -323,6 +323,8 @@ function sharedAgentDir(t: TestContext): string {
 	return path;
 }
 
+const optionsOff = "Context off. Global default off.\nEarly Fusion checks off. Global default off.";
+
 test("only the global opt-in persists across Pi sessions, and global off clears it", async (t) => {
 	const agentDir = sharedAgentDir(t);
 	await t.test("temporary opt-in", async (t) => {
@@ -341,7 +343,7 @@ test("only the global opt-in persists across Pi sessions, and global off clears 
 		assert.equal(queryAutoEffort(), false);
 		await prompt("/copilot-effort status");
 		assert.deepEqual(notifications.at(-1), {
-			message: "Copilot automatic effort off. Global default on.", type: "info",
+			message: `Copilot automatic effort off. Global default on.\n${optionsOff}`, type: "info",
 		});
 	});
 	for (const reason of ["startup", "new", "resume", "fork"] as const) {
@@ -364,7 +366,7 @@ test("only the global opt-in persists across Pi sessions, and global off clears 
 		await prompt("/copilot-effort status");
 		assert.equal(queryAutoEffort(), false);
 		assert.deepEqual(notifications.at(-1), {
-			message: "Copilot automatic effort off. Global default off.", type: "info",
+			message: `Copilot automatic effort off. Global default off.\n${optionsOff}`, type: "info",
 		});
 	});
 	await t.test("later session stays off", async (t) => {
@@ -465,6 +467,35 @@ test("an unrelated file at the preference path is neither an opt-in nor overwrit
 	}
 	assert.equal(queryAutoEffort(), false);
 	assert.equal(readFileSync(marker, "utf8"), "unrelated content");
+});
+
+test("invalid optional markers do not opt in and cannot be replaced or removed by a command", async (t) => {
+	const agentDir = sharedAgentDir(t);
+	const contextMarker = join(agentDir, "copilot-effort-context");
+	const earlyMarker = join(agentDir, "copilot-fusion-early");
+	writeFileSync(contextMarker, "unrelated content");
+	writeFileSync(join(agentDir, "empty"), "");
+	symlinkSync("empty", earlyMarker);
+	const { prompt, notifications, answers, requests } = await sessionFixture(t, { agentDir, ui: true });
+
+	await prompt("/copilot-effort status");
+	assert.equal(notifications.at(-1)?.type, "warning");
+	assert.match(notifications.at(-1)?.message ?? "", /Context off\. Global default unknown\.\nEarly Fusion checks off\. Global default unknown\./);
+	for (const option of ["context", "early"]) {
+		for (const [value, action] of [["on", "save"], ["off", "clear"]]) {
+			await prompt(`/copilot-effort ${option} ${value} --global`);
+			assert.equal(notifications.at(-1)?.type, "warning");
+			assert.match(notifications.at(-1)?.message ?? "", new RegExp(`Could not ${action} the Copilot effort ${option} default`));
+		}
+	}
+	assert.equal(readFileSync(contextMarker, "utf8"), "unrelated content");
+	assert.equal(readlinkSync(earlyMarker), "empty");
+	assert.equal(readFileSync(earlyMarker, "utf8"), "");
+	await prompt("First");
+	await prompt("/copilot-effort auto");
+	answers.push(() => decision(1));
+	await prompt("Second");
+	assert.deepEqual(requests.map((r) => JSON.parse(r)), [{ request: "Second" }]);
 });
 
 test("reroute on a direct model explains the requirement without sending a request", async (t) => {
@@ -671,6 +702,104 @@ test("a strong effort increase can check Fusion early and reuses one decision on
 			assert.equal(statuses.get("copilot-fusion"), `Fusion: ${claude} → ${secondModel}`);
 		});
 	}
+});
+
+test("global effort options persist independently and respect invocation flags", async (t) => {
+	const agentDir = sharedAgentDir(t);
+	await t.test("save context on an ineligible model without enabling auto", async (t) => {
+		const { prompt, notifications, requests, routes, sent } = await sessionFixture(t, {
+			agentDir, saved: { [`${id}/${claude}`]: "high" },
+		});
+		for (const command of ["context on", "early on", "early --global", "context on --global extra"]) {
+			await prompt(`/copilot-effort ${command}`);
+			assert.equal(notifications.at(-1)?.type, "warning");
+		}
+		await prompt("/copilot-effort status");
+		assert.equal(notifications.at(-1)?.message, `Copilot automatic effort off. Global default off.\n${optionsOff}`);
+		await prompt("/copilot-effort context on --global");
+		await prompt("/copilot-effort context on --global");
+		assert.match(notifications.at(-1)?.message ?? "", /four earlier user requests to Copilot Decisions/);
+		assert.deepEqual([requests, routes, sent], [[], [], []]);
+	});
+
+	const turns = ["Name the branch", "List its files", "Prove consistency"];
+	for (const [name, commands, context, early] of [
+		["restore only context", [], true, false],
+		["add early checks", ["early on --global"], true, true],
+		["restore both", [], true, true],
+		["clear context without clearing early", ["context off --global"], false, true],
+		["restore only early checks", [], false, true],
+		["clear early checks", ["early off --global"], false, false],
+	] as const) {
+		await t.test(name, async (t) => {
+			const checks: unknown[] = [];
+			const { prompt, notifications, routes, requests, answers, queryAutoEffort } = await sessionFixture(t, {
+				agentDir, modelId: "fusion-high", routeReply: ({ multi_turn }) => {
+					checks.push(multi_turn);
+					return modelCard();
+				},
+			});
+			for (const command of commands) {
+				await prompt(`/copilot-effort ${command}`);
+				assert.equal(notifications.at(-1)?.type, "info");
+				if (command === "early on --global") assert.match(notifications.at(-1)?.message ?? "", /routing context.*credits/);
+			}
+			assert.equal(queryAutoEffort(), false);
+			assert.deepEqual(routes, []);
+			await prompt(turns[0]);
+			assert.deepEqual(requests, []);
+			await prompt("/copilot-effort auto");
+			answers.push(() => decision(0), () => decision(2));
+			await prompt(turns[1]);
+			await prompt(turns[2]);
+			assert.equal(requests.length, 2);
+			assert.deepEqual(JSON.parse(requests[1]), context
+				? { request: turns[2], previousRequests: turns.slice(0, 2) }
+				: { request: turns[2] });
+			assert.deepEqual(routes, early ? turns : turns.slice(0, 2));
+			if (early) assert.deepEqual(checks[2], {
+				routing_intent: "drift_check", turns_since_anchor: 2, current_skip_window: 4, anchor_cap_vector: baseline,
+			});
+		});
+	}
+
+	await t.test("global off leaves explicit flags in effect for this invocation", async (t) => {
+		const { prompt, notifications, requests, answers, routes } = await sessionFixture(t, {
+			agentDir, modelId: "fusion", args: ["--copilot-effort-context", earlyFlag], routeReply: () => modelCard(),
+		});
+		for (const option of ["context", "early"]) {
+			await prompt(`/copilot-effort ${option} on --global`);
+			await prompt(`/copilot-effort ${option} off --global`);
+			assert.match(notifications.at(-1)?.message ?? "", /on via --copilot-.*Global default off/);
+		}
+		await prompt("/copilot-effort status");
+		assert.equal(notifications.at(-1)?.message, [
+			"Copilot automatic effort off. Global default off.",
+			"Context on via --copilot-effort-context. Global default off.",
+			"Early Fusion checks on via --copilot-fusion-early. Global default off.",
+		].join("\n"));
+		await prompt("/copilot-effort auto");
+		answers.push(() => decision(0), () => decision(0), () => decision(2));
+		for (const turn of turns) await prompt(turn);
+		assert.deepEqual(routes, turns);
+		assert.deepEqual(JSON.parse(requests[2]), { request: turns[2], previousRequests: turns.slice(0, 2) });
+	});
+
+	await t.test("restore both defaults on reload without inheriting prior CLI flags", async (t) => {
+		const { prompt, session, notifications, requests, routes, answers } = await sessionFixture(t, {
+			agentDir, modelId: "fusion", routeReply: () => modelCard(),
+		});
+		await prompt("/copilot-effort status");
+		assert.equal(notifications.at(-1)?.message, `Copilot automatic effort off. Global default off.\n${optionsOff}`);
+		await prompt("/copilot-effort context on --global");
+		await prompt("/copilot-effort early on --global");
+		await prompt("/copilot-effort auto --global");
+		await session.reload();
+		answers.push(() => decision(0), () => decision(0), () => decision(2));
+		for (const turn of turns) await prompt(turn);
+		assert.deepEqual(routes, turns);
+		assert.deepEqual(JSON.parse(requests[2]), { request: turns[2], previousRequests: turns.slice(0, 2) });
+	});
 });
 
 test("an early check cannot force a switch or postpone the next scheduled check", async (t) => {

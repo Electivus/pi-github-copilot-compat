@@ -8,8 +8,20 @@ import { excerpt, requestText } from "./prompt.ts";
 export const DECISION_MODEL = "gpt-6-luna-decisions";
 const FLAG = "copilot-auto-effort";
 const STATUS = "copilot-effort";
-const CONTEXT_FLAG = "copilot-effort-context";
-const EARLY_FLAG = "copilot-fusion-early";
+const CONTEXT = {
+	name: "context", label: "Context",
+	flag: "copilot-effort-context",
+	description: "Include up to four earlier user requests in automatic Copilot effort decisions",
+	notice: "Automatic effort can now send up to four earlier user requests to Copilot Decisions.",
+};
+const EARLY = {
+	name: "early", label: "Early Fusion checks",
+	flag: "copilot-fusion-early",
+	description: "Let a sharp rise in automatic effort trigger an early Fusion model check",
+	notice: "An early Fusion check sends routing context to Copilot and may add latency or cost credits.",
+};
+const OPTIONS = [CONTEXT, EARLY];
+type EffortOption = (typeof OPTIONS)[number];
 const TEXT_LIMIT = 4_000;
 const LEVELS = ["low", "medium", "high"] as const;
 type Level = (typeof LEVELS)[number];
@@ -106,6 +118,20 @@ function markerExists(path: string): boolean {
 	return marker !== undefined;
 }
 
+function onOff(enabled: boolean | undefined) {
+	if (enabled === undefined) return "unknown";
+	return enabled ? "on" : "off";
+}
+
+function readPreference(path: string, label: string, onError: (message: string) => void) {
+	try {
+		return markerExists(path);
+	} catch (error) {
+		onError(`Could not read the ${label}. ${(error as Error).message}`);
+		return undefined;
+	}
+}
+
 function writeDefault(path: string, enabled: boolean) {
 	if (enabled) {
 		mkdirSync(dirname(path), { recursive: true });
@@ -128,7 +154,15 @@ export function registerAutoEffort(
 	provider: { id: string; automaticLevels(model: Target): ModelThinkingLevel[] },
 	savedLevel: (model: Target) => ModelThinkingLevel | undefined,
 ) {
-	const marker = join(getAgentDir(), FLAG);
+	const agentDir = getAgentDir();
+	const marker = join(agentDir, FLAG);
+	const optionMarker = (option: EffortOption) => join(agentDir, option.flag);
+	const savedOptions = new Set<EffortOption>();
+	const optionEnabled = (option: EffortOption) => savedOptions.has(option) || pi.getFlag(option.flag) === true;
+	const optionStatus = (option: EffortOption, saved: boolean | undefined) => {
+		const source = pi.getFlag(option.flag) === true ? ` via --${option.flag}` : "";
+		return `${option.label} ${onOff(optionEnabled(option))}${source}. Global default ${onOff(saved)}.`;
+	};
 	let overridden = false;
 	let selection: Selection | undefined;
 	const observed: { model?: string; level?: ModelThinkingLevel } = {};
@@ -156,14 +190,8 @@ export function registerAutoEffort(
 		if (ctx.hasUI) ctx.ui.notify(message, "warning");
 		else console.error(message);
 	};
-	const readDefault = (ctx: ExtensionContext) => {
-		try {
-			return markerExists(marker);
-		} catch (error) {
-			warn(ctx, `Could not read the Copilot effort default. ${(error as Error).message}`);
-			return false;
-		}
-	};
+	const readDefault = (ctx: ExtensionContext) =>
+		readPreference(marker, "Copilot effort default", (message) => warn(ctx, message));
 	const rememberModelChange = (selected?: Target) => {
 		const model = modelKey(selected);
 		if (model === observed.model) return;
@@ -219,32 +247,44 @@ export function registerAutoEffort(
 		const model = ctx.modelRegistry.find(provider.id, modelId);
 		reply(model !== undefined && ineligibleReason(model, ctx) === undefined);
 	});
-	pi.registerFlag(EARLY_FLAG, {
-		type: "boolean",
-		description: "Let a sharp rise in automatic effort trigger an early Fusion model check",
-	});
-	pi.registerFlag(CONTEXT_FLAG, {
-		type: "boolean",
-		description: "Include up to four earlier user requests in automatic Copilot effort decisions",
-	});
+	for (const { flag, description } of OPTIONS) {
+		pi.registerFlag(flag, { type: "boolean", description });
+	}
 	pi.registerFlag(FLAG, {
 		type: "boolean",
 		description: "Let Copilot classify user text for low, medium or high effort on the initial model (may use credits)",
 	});
 	pi.registerCommand("copilot-effort", {
-		description: "Set automatic Copilot effort with auto, off or status. Use --global to save a default. Sends user text to Copilot Decisions.",
+		description: "Set automatic Copilot effort or its context and early Fusion options. Use --global to save a default. Sends user text to Copilot Decisions.",
 		async handler(args, ctx) {
 			const command = args.trim().replace(/\s+/g, " ");
 			if (command === "" || command === "status") {
-				const status = `Copilot automatic effort ${active(ctx) ? "on" : "off"}.`;
-				try {
-					return ctx.ui.notify(`${status} Global default ${markerExists(marker) ? "on" : "off"}.`, "info");
-				} catch (error) {
-					return ctx.ui.notify(`${status} Could not read the Copilot effort default. ${(error as Error).message}`, "warning");
+				const errors: string[] = [];
+				const report = (message: string) => { errors.push(message); };
+				const global = readPreference(marker, "Copilot effort default", report);
+				const status = [`Copilot automatic effort ${onOff(!!active(ctx))}. Global default ${onOff(global)}.`];
+				for (const option of OPTIONS) {
+					const saved = readPreference(optionMarker(option), `Copilot effort ${option.name} default`, report);
+					status.push(optionStatus(option, saved));
 				}
+				return ctx.ui.notify([...status, ...errors].join("\n"), errors.length ? "warning" : "info");
+			}
+			const [name, value, scope, extra] = command.split(" ");
+			const option = OPTIONS.find((item) => item.name === name);
+			if (option && (value === "on" || value === "off") && scope === "--global" && extra === undefined) {
+				const enabled = value === "on";
+				try {
+					writeDefault(optionMarker(option), enabled);
+				} catch (error) {
+					return ctx.ui.notify(`Could not ${enabled ? "save" : "clear"} the Copilot effort ${name} default. ${(error as Error).message}`, "warning");
+				}
+				if (enabled) savedOptions.add(option);
+				else savedOptions.delete(option);
+				const status = optionStatus(option, enabled);
+				return ctx.ui.notify(enabled ? `${status} ${option.notice}` : status, "info");
 			}
 			const change = /^(auto|off)( --global)?$/.exec(command);
-			if (!change) return ctx.ui.notify("Usage: /copilot-effort auto [--global] | off [--global] | status", "warning");
+			if (!change) return ctx.ui.notify("Usage: /copilot-effort auto [--global] | off [--global] | status | context <on|off> --global | early <on|off> --global", "warning");
 			const enabled = change[1] === "auto";
 			const global = !!change[2];
 			if (enabled && !ctx.isIdle()) return ctx.ui.notify("Wait until Pi is idle to enable automatic effort.", "warning");
@@ -312,7 +352,7 @@ export function registerAutoEffort(
 	});
 
 	function earlierUsers(ctx: ExtensionContext) {
-		if (pi.getFlag(CONTEXT_FLAG) !== true) return [];
+		if (!optionEnabled(CONTEXT)) return [];
 		return ctx.sessionManager.buildSessionProjection?.().messages.filter((m) => m.role === "user") ?? [];
 	}
 
@@ -374,6 +414,12 @@ export function registerAutoEffort(
 
 	return {
 		async start(reason: string, ctx: ExtensionContext) {
+			savedOptions.clear();
+			for (const option of OPTIONS) {
+				if (readPreference(optionMarker(option), `Copilot effort ${option.name} default`, (message) => warn(ctx, message))) {
+					savedOptions.add(option);
+				}
+			}
 			stop(ctx);
 			observed.model = modelKey(ctx.model);
 			observed.level = pi.getThinkingLevel?.();
@@ -423,7 +469,7 @@ export function registerAutoEffort(
 			const user = request.reason === "user" && (history.pop() ?? request.messages.findLast((m) => m.role === "user"));
 			const decision = user ? userDecision(user, ctx, request.signal, history) : undefined;
 			return {
-				checkEarly: pi.getFlag(EARLY_FLAG) === true ? decision?.checkEarly : undefined,
+				checkEarly: optionEnabled(EARLY) ? decision?.checkEarly : undefined,
 				level(model: Target) {
 					if (state !== active(ctx) || fixed(request.model, ctx)) return undefined;
 					const pinned = fixed(model, ctx);

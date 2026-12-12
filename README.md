@@ -98,7 +98,16 @@ Pi extensions such as pstack can check whether a child can inherit automatic eff
 
 **What leaves Pi.** For each eligible user request the extension sends up to 4,000 UTF-16 code units of the current user text to Copilot's `gpt-6-luna-decisions`. By default it sends no earlier messages. It excludes system prompts, separate image parts and tool results from the classifier input. The extra request can add latency and may cost credits. The extension only adds costs Copilot reports for assistant replies to the session total.
 
-Start Pi with `--copilot-effort-context` to include up to four earlier user requests from the active conversation in the same decision. For example, “implement that now” can refer to the design you just requested. Current text gets priority within the shared 4,000-unit budget. Earlier requests use the space left, newest first. The flag does not turn automatic effort on. It does not change Fusion's separate routing window.
+You can save two independent options. Both start off. Neither enables automatic effort.
+
+| Option | Save for this and future sessions | Clear the default | Enable for one invocation |
+| --- | --- | --- | --- |
+| Send up to four earlier user requests to Copilot Decisions | `/copilot-effort context on --global` | `/copilot-effort context off --global` | `--copilot-effort-context` |
+| Allow [early Fusion checks](#when-fusion-checks-the-model-again), which can send an extra routing request and may cost credits | `/copilot-effort early on --global` | `/copilot-effort early off --global` | `--copilot-fusion-early` |
+
+The extension saves each option as an empty file in your agent directory: `copilot-effort-context` or `copilot-fusion-early`. A change applies immediately to this session. Other sessions read it when they start or reload. Clearing a default leaves an explicit command-line flag in effect. Run `/copilot-effort status` to compare current and saved values, even when automatic effort is off.
+
+With context on, Copilot Decisions receives earlier requests from the active conversation. For example, “implement that now” can refer to the design you just requested. Current text gets priority within the shared 4,000-unit budget. Earlier requests use the space left, newest first. This option does not change Fusion's separate routing window.
 
 For both effort and Fusion routing, the extension uses the question following a Pi skill block when present. Pi expands prompt templates without marking the arguments. If the text exceeds the limit and contains whitespace, the extension keeps the beginning and end with an ellipsis between them. This keeps a trailing question but can omit instructions in the middle. The chat model still receives the full prompt.
 
@@ -338,7 +347,7 @@ The decision rule is an inference, not a documented service guarantee. The exten
 
 If a scheduled check fails or picks an unreachable model, the extension keeps the working route and retries the check on the next user request. Missing, invalid or disabled policy data or scores leave the session on its existing route without scheduled checks. Normal renewal and image handling still apply.
 
-With `--copilot-fusion-early`, a request that Fusion would normally skip can trigger a `drift_check`. This option is off by default. It requires both automatic effort and an active `model_cards` policy. The extension checks early when the last automatic level on the current model was `low` and the new effort score is at least 1.75 out of 2. This cutoff is a local choice, not a Copilot rule.
+With `/copilot-effort early on --global` or `--copilot-fusion-early`, a request that Fusion would normally skip can trigger a `drift_check`. This option is off by default. It requires both automatic effort and an active `model_cards` policy. The extension checks early when the last automatic level on the current model was `low` and the new effort score is at least 1.75 out of 2. This cutoff is a local choice, not a Copilot rule.
 
 An early check sends the usual routing context to `/auto`. The extension uses the same effort score for the model that handles the request, within that model’s supported levels. It does not ask Decisions twice or add a second check when one is due. The effort score alone cannot switch models. If the model-card scores do not warrant a switch or the routing request fails, the next scheduled check stays on the original turn. For example, an extra check on request 3 can keep the model and still leave request 5 due.
 
