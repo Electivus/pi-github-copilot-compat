@@ -36,6 +36,9 @@ import {
 	nanoAiuFromStreamEvent,
 	quotaFromHeaders,
 	quotaFromStreamEvent,
+	SessionSpend,
+	USAGE_ENTRY,
+	type UsageEntry,
 	withHint,
 } from "./quota.ts";
 import { closeCopilotWebSocketSessions, copilotResponsesWebSocketFetch } from "./websocket.ts";
@@ -145,15 +148,31 @@ export default function (pi: ExtensionAPI) {
 		for (const { effort, router } of efforts) {
 			if (model.provider !== id || model.id !== effort.id) router.forget(ctx.sessionManager.getSessionId());
 		}
-		if (model.provider !== id && ctx.hasUI) ctx.ui.setStatus(QUOTA_STATUS_KEY, undefined);
+		if (model.provider === id) render(ctx);
+		else if (ctx.hasUI) ctx.ui.setStatus(QUOTA_STATUS_KEY, undefined);
 	});
 	// Usage extensions for Copilot look for the native provider's ID, so this provider shows its own allowance and
 	// what each session's replies cost. Each reply updates the line.
 	let quota: CopilotQuota | undefined;
-	const spent = new Map<string, number>();
+	let active: SessionSpend | undefined;
+	const spend = (ctx: ExtensionContext) => {
+		const sessionId = ctx.sessionManager.getSessionId();
+		if (active?.sessionId !== sessionId) active = new SessionSpend(sessionId, ctx.sessionManager.getEntries());
+		return active;
+	};
+	const save = (usage: SessionSpend, entry: UsageEntry | undefined) => {
+		if (!entry) return;
+		try {
+			pi.appendEntry(USAGE_ENTRY, entry);
+		} catch {
+			// A failed session write must not interrupt the model stream.
+			usage.partial = true;
+		}
+	};
 	const render = (ctx: ExtensionContext) => {
-		if (!ctx.hasUI) return;
-		const text = formatStatus(quota, spent.get(ctx.sessionManager.getSessionId()) ?? 0);
+		if (!ctx.hasUI || ctx.model?.provider !== id) return;
+		const usage = spend(ctx);
+		const text = formatStatus(quota, usage.total, usage.partial);
 		if (text === undefined) {
 			ctx.ui.setStatus(QUOTA_STATUS_KEY, undefined);
 			return;
@@ -163,6 +182,7 @@ export default function (pi: ExtensionAPI) {
 	};
 	// A new, resumed or forked session shows its own cost, or none yet.
 	pi.on("session_start", (_event, ctx) => {
+		active = undefined;
 		if (ctx.model?.provider === id) render(ctx);
 	});
 	pi.on("after_provider_response", ({ headers }, ctx) => {
@@ -171,17 +191,27 @@ export default function (pi: ExtensionAPI) {
 		quota = snapshot;
 		render(ctx);
 	});
-	pi.on("provider_stream_event", ({ provider, data }, ctx) => {
+	pi.on("provider_stream_event", ({ provider, api, data }, ctx) => {
 		if (provider !== id) return;
 		const snapshot = quotaFromStreamEvent(data);
 		const nanoAiu = nanoAiuFromStreamEvent(data);
 		if (snapshot === undefined && nanoAiu === undefined) return;
 		quota = snapshot ?? quota;
 		if (nanoAiu !== undefined) {
-			const sessionId = ctx.sessionManager.getSessionId();
-			spent.set(sessionId, (spent.get(sessionId) ?? 0) + nanoAiu);
+			const usage = spend(ctx);
+			save(usage, usage.observe(api, data, nanoAiu));
 		}
 		render(ctx);
+	});
+	pi.on("message_end", ({ message }, ctx) => {
+		if (message.role !== "assistant" || message.provider !== id) return;
+		if (message.stopReason === "error" || message.stopReason === "aborted") return;
+		const usage = spend(ctx);
+		const gap = usage.finish(message.api, message.responseId);
+		if (gap) {
+			save(usage, gap);
+			render(ctx);
+		}
 	});
 }
 
