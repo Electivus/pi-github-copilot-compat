@@ -316,6 +316,7 @@ test("the extension registers the provider, a fusion virtual model and its handl
 		"session_start",
 		"session_tree",
 		"thinking_level_select",
+		"turn_end",
 	]);
 
 	const { models, provider } = await harness(t);

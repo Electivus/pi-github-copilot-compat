@@ -70,6 +70,8 @@ async function sessionFixture(t: TestContext, opts: {
 	template?: string;
 	routeReply?: () => Response;
 	read?: boolean;
+	reads?: string[];
+	retryAt?: number;
 	retry?: boolean;
 	agentDir?: string;
 	reason?: SessionStartEvent["reason"];
@@ -123,9 +125,12 @@ async function sessionFixture(t: TestContext, opts: {
 				const body = await request.json();
 				chats.push(body.messages.findLast((m: { role: string }) => m.role === "user").content[0].text);
 				sent.push(body.reasoning_effort);
-				if (opts.retry && sent.length === 1) return new Response("busy", { status: 503 });
-				const read = opts.read && sent.length === 1;
-				const call = { index: 0, id: "call_example", type: "function", function: { name: "read", arguments: '{"path":"example.txt"}' } };
+				if (sent.length === (opts.retryAt ?? (opts.retry ? 1 : 0))) return new Response("busy", { status: 503 });
+				const read = opts.read && sent.length === 1 ? "example.txt" : opts.reads?.shift();
+				const call = {
+					index: 0, id: `call_${sent.length}`, type: "function",
+					function: { name: "read", arguments: JSON.stringify({ path: read }) },
+				};
 				const delta = read ? { tool_calls: [call] } : { content: "ok" };
 				const chunk = { id: `fake-${sent.length}`, choices: [{ index: 0, delta, finish_reason: read ? "tool_calls" : "stop" }] };
 				return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, {
@@ -140,7 +145,7 @@ async function sessionFixture(t: TestContext, opts: {
 	const settingsManager = SettingsManager.inMemory({
 		defaultThinkingLevel: "high",
 		modelThinkingLevels: opts.saved,
-		retry: { enabled: !!opts.retry, maxRetries: 1, baseDelayMs: 1 },
+		retry: { enabled: !!opts.retry || !!opts.retryAt, maxRetries: 1, baseDelayMs: 1 },
 	});
 	const eventBus = createEventBus();
 	const services = await createAgentSessionServices({
@@ -163,7 +168,7 @@ async function sessionFixture(t: TestContext, opts: {
 	assert.ok(model);
 	const { session } = await createAgentSessionFromServices({
 		services, sessionManager: SessionManager.inMemory(root), model, thinkingLevel: cli?.thinking,
-		tools: opts.read ? ["read"] : [],
+		tools: opts.read || opts.reads ? ["read"] : [],
 		sessionStartEvent: opts.reason ? { type: "session_start", reason: opts.reason } : undefined,
 	});
 	t.after(() => session.dispose());
@@ -663,6 +668,69 @@ test("the session abort signal stops a pending classification", async (t) => {
 	assert.equal(aborted, true);
 	assert.equal(requests.length, 1);
 	assert.equal(session.thinkingLevel, "high");
+});
+
+test("two failed tool rounds raise the next fresh request by one level and retries reuse it", async (t) => {
+	for (const modelId of [claude, "fusion", "fusion-high"]) {
+		await t.test(modelId, async (t) => {
+			const { session, prompt, requests, answers, sent, routes } = await sessionFixture(t, {
+				modelId, reads: ["missing", "missing"], retryAt: 3,
+			});
+			await prompt("/copilot-effort auto");
+			answers.push(() => decision(0));
+			await prompt("Locate the queue");
+			assert.deepEqual(sent, ["low", "low", "medium", "medium"]);
+			assert.equal(requests.length, 1);
+			assert.equal(routes.length, modelId === claude ? 0 : 1);
+			assert.equal(session.messages.findLast((m) => m.role === "assistant")?.thinkingLevel, "medium");
+			assert.equal(session.thinkingLevel, "high");
+		});
+	}
+});
+
+test("successful work breaks a failure streak but six tool rounds still raise effort within declared levels", async (t) => {
+	const { prompt, answers, sent, requests } = await sessionFixture(t, {
+		reads: ["missing", "example.txt", "missing", "example.txt", "example.txt", "example.txt", "missing", "missing"],
+		credential: account({ reasoningEffortLevels: { [claude]: ["low", "high"] } }),
+	});
+	await prompt("/copilot-effort auto");
+	answers.push(() => decision(0));
+	await prompt("Check each input");
+	assert.deepEqual(sent, [...Array(6).fill("low"), "high", "high", "high"]);
+	assert.equal(requests.length, 1);
+});
+
+test("manual effort never escalates and a new user request resets the tool counters", async (t) => {
+	const reads = ["missing", "missing"];
+	const { session, prompt, answers, sent } = await sessionFixture(t, { reads });
+	session.setThinkingLevel("low");
+	await prompt("Manually chosen");
+	assert.deepEqual(sent, ["low", "low", "low"]);
+	await prompt("/copilot-effort auto");
+	answers.push(() => decision(0), () => decision(0));
+	reads.push("missing");
+	await prompt("First attempt");
+	reads.push("missing");
+	await prompt("Another request");
+	assert.deepEqual(sent.slice(3), ["low", "low", "low", "low"]);
+	reads.push("missing", "missing");
+	await prompt("Continue");
+	assert.deepEqual(sent.slice(-3), ["low", "low", "medium"]);
+});
+
+test("a manual change while tools are running cancels automatic raises", async (t) => {
+	const { session, prompt, answers, sent } = await sessionFixture(t, { reads: ["missing", "missing", "missing", "missing"] });
+	await prompt("/copilot-effort auto");
+	answers.push(() => decision(0));
+	const unsubscribe = session.subscribe((event) => {
+		if (event.type === "message_end" && event.message.role === "toolResult" && sent.length === 1) {
+			session.setThinkingLevel("medium");
+		}
+	});
+	t.after(unsubscribe);
+	await prompt("Locate the example");
+	assert.deepEqual(sent, ["low", "medium", "medium", "medium", "medium"]);
+	assert.equal(session.thinkingLevel, "medium");
 });
 
 test("a tool result and a retry keep the level without another classification", async (t) => {

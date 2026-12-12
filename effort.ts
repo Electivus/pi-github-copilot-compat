@@ -90,6 +90,7 @@ type Selection = {
 	controller: AbortController;
 	previous?: { model: string; level: Level };
 	temporary?: { original: ModelThinkingLevel; applied: Level };
+	work?: { model: Target; level: Level; rounds: number; failures: number };
 };
 
 // Pi does not expose the origin of the initial thinking level to extensions.
@@ -274,9 +275,35 @@ export function registerAutoEffort(
 		overridden = true;
 		stop(ctx);
 	});
-	pi.on("agent_settled", (_event, ctx) => restore(ctx));
+	pi.on("turn_end", ({ message, toolResults }, ctx) => {
+		const state = active(ctx);
+		const work = state?.work;
+		if (!state || !work || !toolResults.length || message.role !== "assistant" ||
+			message.provider !== provider.id || message.model !== work.model.id ||
+			fixed(work.model, ctx) || (ctx.model?.api === "pi-virtual" && fixed(ctx.model, ctx))) return;
+		work.rounds++;
+		work.failures = toolResults.every((result) => result.isError) ? work.failures + 1 : 0;
+		if (work.failures < 2 && work.rounds < 6) return;
+		const next = levels(work.model).find((level) => LEVELS.indexOf(level) > LEVELS.indexOf(work.level));
+		if (!next) return;
+		if (state.temporary) {
+			if (pi.getThinkingLevel() !== state.temporary.applied) return;
+			state.temporary.applied = next;
+			setLevel(next);
+		}
+		state.previous = { model: work.model.id, level: next };
+		state.work = { model: work.model, level: next, rounds: 0, failures: 0 };
+		show(ctx, `Copilot effort: auto · ${work.level} → ${next}`);
+	});
+	pi.on("agent_settled", (_event, ctx) => {
+		const state = active(ctx);
+		if (state) state.work = undefined;
+		restore(ctx);
+	});
 	pi.on("session_tree", (_event, ctx) => {
-		if (selection) selection.previous = undefined;
+		if (!selection) return;
+		selection.previous = undefined;
+		selection.work = undefined;
 	});
 
 	function earlierUsers(ctx: ExtensionContext) {
@@ -292,7 +319,10 @@ export function registerAutoEffort(
 		const previous = state.previous?.model === model.id && allowed.includes(state.previous.level)
 			? state.previous.level : undefined;
 		const text = requestText(message).trim();
-		if (!text || (text.length < 64 && confirmations.has(text.toLowerCase().replace(/[.?! ]+$/u, "")))) return previous;
+		if (!text || (text.length < 64 && confirmations.has(text.toLowerCase().replace(/[.?! ]+$/u, "")))) {
+			if (previous) state.work = { model, level: previous, rounds: 0, failures: 0 };
+			return previous;
+		}
 		const before = pi.getThinkingLevel();
 		const cancel = state.controller.signal;
 		const input = decisionInput(text, history ?? earlierUsers(ctx));
@@ -303,7 +333,10 @@ export function registerAutoEffort(
 		if (current.length < 2) return undefined;
 		const level = score === undefined ? undefined : effortForScore(score, current, previous);
 		const chosen = level ?? (previous && current.includes(previous) ? previous : undefined);
-		if (chosen) state.previous = { model: model.id, level: chosen };
+		if (chosen) {
+			state.previous = { model: model.id, level: chosen };
+			state.work = { model, level: chosen, rounds: 0, failures: 0 };
+		}
 		show(ctx, `Copilot effort: auto · ${chosen ?? "default"}${level ? "" : " (fallback)"}`);
 		return chosen;
 	}
@@ -342,7 +375,9 @@ export function registerAutoEffort(
 		async user(message: UserMessage, ctx: ExtensionContext) {
 			const state = active(ctx);
 			const model = ctx.model;
-			if (!state || !model || model.api === "pi-virtual") return;
+			if (!state) return;
+			state.work = undefined;
+			if (!model || model.api === "pi-virtual") return;
 			const level = await choose(model, message, ctx, ctx.signal);
 			if (!level || state !== active(ctx)) return;
 			const original = state.temporary?.original ?? pi.getThinkingLevel();
@@ -355,6 +390,8 @@ export function registerAutoEffort(
 			const pinned = fixed(model, ctx);
 			if (pinned) return pinned;
 			if (request.reason !== "user") {
+				const work = active(ctx)?.work;
+				if (request.reason === "continuation" && work?.model.id === model.id) return work.level;
 				const prior = request.failed ?? request.previous;
 				return prior?.model.provider === model.provider && prior.model.id === model.id ? prior.thinkingLevel : undefined;
 			}
