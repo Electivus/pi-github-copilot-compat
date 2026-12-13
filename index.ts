@@ -330,8 +330,10 @@ export function createCopilotCompatProvider(
 		if (!wireId) throw new Error(`Unknown Copilot WebSocket model: ${model.id}`);
 		const token = sessionToken(model, options);
 		const fusionHeaders: ProviderHeaders = token === undefined ? {} : { "Copilot-Session-Token": token };
+		const warm = options?.canDispatchCacheWarm && webSocketWarm(options.canDispatchCacheWarm, options.signal);
 		return {
 			...withCopilotHeaders(context, { ...options, headers: { ...options?.headers, ...fusionHeaders } }),
+			signal: warm?.signal ?? options?.signal,
 			fetch: copilotResponsesWebSocketFetch(
 				model.baseUrl,
 				wireId,
@@ -340,7 +342,7 @@ export function createCopilotCompatProvider(
 				// A replay such as Pi's cache warm goes on a socket of its own, so it never becomes the session's
 				// continuation and the next real request still sends only its new items.
 				options?.disableContinuation ? undefined : options?.sessionId,
-				options?.canDispatchCacheWarm,
+				warm?.canSend,
 			),
 			maxRetries: 0,
 		};
@@ -858,6 +860,24 @@ function countCacheWrites(model: Model<Api>, usage: Usage, writes: CacheWrites):
 	usage.cacheWrite += unnamed;
 	if (writes.oneHour !== undefined) usage.cacheWrite1h = writes.oneHour;
 	calculateCost(model, usage);
+}
+
+// Responses classifies a rejected fetch by its signal, not by the name of the error.
+// Only the transport's refusal cancels this warm, never a route lookup or another request.
+function webSocketWarm(canDispatch: () => boolean, signal?: AbortSignal) {
+	const veto = new AbortController();
+	return {
+		signal: signal ? AbortSignal.any([signal, veto.signal]) : veto.signal,
+		canSend() {
+			try {
+				if (canDispatch() === true) return true;
+			} catch {
+				// An unavailable route also vetoes the send.
+			}
+			veto.abort();
+			return false;
+		},
+	};
 }
 
 function withCopilotHeaders<T extends StreamOptions>(context: TranscriptContext, options?: T) {
