@@ -1166,6 +1166,61 @@ test("a WebSocket model sends a thinking level change as configuration_update it
 	assert.equal(frames[1].reasoning?.effort, frames[0].reasoning?.effort);
 });
 
+test("a veto after WebSocket open aborts only that cache warm", async (t) => {
+	const { provider, credentials, models } = setup();
+	await credentials.modify(provider.id, async () =>
+		fakeCredential({
+			availableModelIds: [websocketOnly],
+			chatCompletionsModelIds: [],
+			webSocketModelIds: [websocketOnly],
+		}),
+	);
+	const [model] = await models.getAvailable(provider.id);
+	const sent = Promise.withResolvers<FixtureSocket>();
+	let sends = 0;
+	let onOpen = () => {};
+	class FixtureSocket extends EventTarget {
+		constructor() {
+			super();
+			queueMicrotask(() => {
+				this.dispatchEvent(new Event("open"));
+				onOpen();
+			});
+		}
+
+		send() {
+			sends++;
+			sent.resolve(this);
+		}
+
+		close() {}
+	}
+	const nativeSocket = globalThis.WebSocket;
+	Object.defineProperty(globalThis, "WebSocket", { value: FixtureSocket });
+	t.after(() => Object.defineProperty(globalThis, "WebSocket", { value: nativeSocket }));
+	const context: Context = { messages: [{ role: "user", content: "Hello", timestamp: 0 }] };
+	const signal = AbortSignal.timeout(5_000);
+	const replay = getCacheWarmingRequestOptions({ sessionId: "shared" }, signal);
+	let eligible = true;
+	const options = { ...replay, canDispatchCacheWarm: () => eligible };
+	const pending = models.completeSimple(model, context, options);
+	const first = await sent.promise;
+	onOpen = () => {
+		eligible = false;
+		queueMicrotask(() => {
+			eligible = true;
+		});
+	};
+	const vetoed = await models.completeSimple(model, context, options);
+	assert.equal(eligible, true);
+	assert.equal(signal.aborted, false);
+	assert.equal(sends, 1);
+	const response = { id: "resp_1", status: "completed", output: [] };
+	first.dispatchEvent(new MessageEvent("message", { data: JSON.stringify({ type: "response.completed", response }) }));
+	assert.equal((await pending).stopReason, "stop");
+	assert.equal(vetoed.stopReason, "aborted");
+});
+
 test("a WebSocket model declares a 30-minute cache, and Pi's warm leaves the session's continuation alone", async (t) => {
 	const { provider, credentials, models } = setup();
 	await credentials.modify(provider.id, async () =>
@@ -1231,7 +1286,8 @@ test("a WebSocket model declares a 30-minute cache, and Pi's warm leaves the ses
 	const replay = getCacheWarmingRequestOptions(options, signal);
 	const expired = { ...replay, canDispatchCacheWarm: () => false };
 	const skipped = await models.completeSimple(model, context, expired);
-	assert.ok(skipped.stopReason === "aborted" || skipped.stopReason === "error");
+	assert.equal(skipped.stopReason, "aborted");
+	assert.equal(signal.aborted, false);
 	assert.equal(connected, 1);
 	const warm = await models.completeSimple(model, context, replay);
 	assert.notEqual(warm.stopReason, "error", warm.errorMessage);
