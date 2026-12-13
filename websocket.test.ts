@@ -205,6 +205,41 @@ test("abort before connecting or before open never sends response.create", async
 	assert.equal(socket.closed, true);
 });
 
+for (const reason of ["veto", "exception", "abort"]) {
+	test(`a cache warm rejected during the handshake sends no frame (${reason})`, async (t) => {
+		const { first, sockets } = mockTransport(t);
+		const controller = new AbortController();
+		let current = true;
+		const fetch = copilotResponsesWebSocketFetch(base, "wire-model", 15_000, 0, undefined, () => {
+			if (!current && reason === "exception") throw new Error("route unavailable");
+			return current;
+		});
+		const pending = fetch(endpoint, { ...request, signal: controller.signal });
+		const socket = await first;
+		if (reason === "abort") controller.abort();
+		else current = false;
+		socket.open();
+		await assert.rejects(pending, { name: "AbortError" });
+		assert.deepEqual(socket.sent, []);
+		assert.equal(socket.closed, true);
+		assert.equal(sockets.length, 1);
+	});
+}
+
+test("a warm that expires after dispatch still receives its response", async (t) => {
+	const { first } = mockTransport(t);
+	let current = true;
+	const fetch = copilotResponsesWebSocketFetch(base, "wire-model", 15_000, 0, undefined, () => current);
+	const pending = fetch(endpoint, request);
+	const socket = await first;
+	socket.open();
+	const response = await pending;
+	assert.equal(socket.sent.length, 1);
+	current = false;
+	assert.match(await complete(socket, response, answer(1)), /response.completed/);
+	assert.equal(socket.closed, true);
+});
+
 test("abort after open errors the body and closes the socket", async (t) => {
 	const { first } = mockTransport(t);
 	const controller = new AbortController();
@@ -389,6 +424,32 @@ async function startContinued(pending: Promise<Response>, socket: { message(data
 	socket.message(JSON.stringify({ type: "response.created", response: {} }));
 	return pending;
 }
+
+test("rejecting a warm after open leaves the session socket and its continuation alone", async (t) => {
+	const { first, sockets } = mockTransport(t);
+	const fetch = copilotResponsesWebSocketFetch(base, "wire-model", 15_000, 0, "session-warm");
+	const pending = fetch(endpoint, sessionRequest(firstInput));
+	const socket = await first;
+	socket.open();
+	await complete(socket, await pending, answer(1));
+
+	let current = true;
+	const warm = copilotResponsesWebSocketFetch(base, "wire-model", 15_000, 0, "session-warm", () => current);
+	const replay = warm(endpoint, sessionRequest(firstInput));
+	await setImmediate();
+	assert.equal(sockets.length, 2);
+	sockets[1].open();
+	current = false;
+	await assert.rejects(replay, { name: "AbortError" });
+	assert.deepEqual(sockets[1].sent, []);
+	assert.equal(sockets[1].closed, true);
+	assert.equal(socket.closed, false);
+
+	const next = fetch(endpoint, sessionRequest([...firstInput, ...replayed(1), toolResult]));
+	await complete(socket, await startContinued(next, socket), answer(2));
+	assert.equal(JSON.parse(socket.sent[1]).previous_response_id, "resp_1");
+	assert.equal(sockets.length, 2);
+});
 
 test("a session opens a new socket on each wire model change and continues on the same model", async (t) => {
 	const { sockets } = mockTransport(t);

@@ -321,7 +321,11 @@ export function createCopilotCompatProvider(
 		const fusionHeaders = { "Copilot-Session-Token": token, "X-GitHub-Api-Version": "2026-09-21" };
 		return { ...sent, headers: { ...sent.headers, ...fusionHeaders } };
 	};
-	const webSocketOptions = <T extends StreamOptions>(model: Model<Api>, context: TranscriptContext, options?: T) => {
+	const webSocketOptions = <T extends StreamOptions & { canDispatchCacheWarm?: () => boolean }>(
+		model: Model<Api>,
+		context: TranscriptContext,
+		options?: T,
+	) => {
 		const wireId = catalogIds.get(model.id);
 		if (!wireId) throw new Error(`Unknown Copilot WebSocket model: ${model.id}`);
 		const token = sessionToken(model, options);
@@ -336,6 +340,7 @@ export function createCopilotCompatProvider(
 				// A replay such as Pi's cache warm goes on a socket of its own, so it never becomes the session's
 				// continuation and the next real request still sends only its new items.
 				options?.disableContinuation ? undefined : options?.sessionId,
+				options?.canDispatchCacheWarm,
 			),
 			maxRetries: 0,
 		};

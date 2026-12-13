@@ -1228,7 +1228,12 @@ test("a WebSocket model declares a 30-minute cache, and Pi's warm leaves the ses
 	const first = await models.completeSimple(model, context, options);
 	assert.equal(first.stopReason, "toolUse", first.errorMessage ?? "unexpected stop reason");
 	// Pi's cache warmer repeats the request it warms with these options.
-	const warm = await models.completeSimple(model, context, getCacheWarmingRequestOptions(options, signal));
+	const replay = getCacheWarmingRequestOptions(options, signal);
+	const expired = { ...replay, canDispatchCacheWarm: () => false };
+	const skipped = await models.completeSimple(model, context, expired);
+	assert.ok(skipped.stopReason === "aborted" || skipped.stopReason === "error");
+	assert.equal(connected, 1);
+	const warm = await models.completeSimple(model, context, replay);
 	assert.notEqual(warm.stopReason, "error", warm.errorMessage);
 	context.messages.push(first, {
 		role: "toolResult",

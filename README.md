@@ -264,7 +264,7 @@ A warm on a `-ws` entry repeats the last request whole, on a WebSocket of its ow
 
 Pi decides when to warm, and only when it expects to save at least USD 0.05, by its own estimate. Set `"cacheWarming": "off"` in Pi's global settings to turn warming off.
 
-For `fusion` and `fusion-high`, both Pi and the extension must support the [proposed `ModelRoute.canWarmCache` callback](https://github.com/Electivus/electivus-pi/pull/1). Official Pi 1.10.0 ignores the callback. Extension 0.28.2 does not supply it. With both changes, Pi can repeat the physical request without asking Fusion to choose again. The extension stops confirming the route after `/copilot-reroute`, after compaction, or when the token has five minutes or less left. The physical model's cache lifetime and Pi's cost check still apply.
+For `fusion` and `fusion-high`, both Pi and the extension must support the [proposed `ModelRoute.canWarmCache` callback](https://github.com/Electivus/electivus-pi/pull/1). For WebSocket requests, use a build that also passes `canDispatchCacheWarm` so the adapter can check the route again after the handshake. Official Pi 1.10.0 and extension 0.28.2 do not include these changes. With both sides in place, Pi can repeat the physical request without asking Fusion to choose again. The extension stops confirming the route after `/copilot-reroute`, after compaction, or when the token has five minutes or less left. The physical model's cache lifetime and Pi's cost check still apply.
 
 ### Allowance and error hints
 
