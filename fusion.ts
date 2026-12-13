@@ -22,6 +22,7 @@ const TIMEOUT_MS = 5_000;
 const RENEW_BEFORE_MS = 5 * 60 * 1_000;
 
 export type Route = {
+	origin: string;
 	modelId: string;
 	sessionToken: string;
 	expiresAt: number;
@@ -56,8 +57,13 @@ export type FusionRouter = {
 	compacted(sessionId: string): void;
 	requestSelection(sessionId: string): void;
 	liveRoute(sessionId: string): Route | undefined;
+	canReuse(sessionId: string, route: Route): boolean;
 	forget(sessionId: string): void;
 };
+
+function needsRenewal(route: Route): boolean {
+	return Date.now() >= route.expiresAt - RENEW_BEFORE_MS;
+}
 
 export function createFusionRouter(tier: FusionTier = "balance"): FusionRouter {
 	const sessions = new Map<string, Session>();
@@ -80,7 +86,7 @@ export function createFusionRouter(tier: FusionTier = "balance"): FusionRouter {
 			const { sessionId } = request;
 			const session = sessions.get(sessionId);
 			if (session?.state === "routing") return session.route;
-			if (!session || Date.now() >= session.route.expiresAt - RENEW_BEFORE_MS) {
+			if (!session || needsRenewal(session.route)) {
 				return track(sessionId, requestRoute(request, tier), undefined);
 			}
 			switch (session.state) {
@@ -122,6 +128,10 @@ export function createFusionRouter(tier: FusionTier = "balance"): FusionRouter {
 			const session = sessions.get(sessionId);
 			if (!session || session.state === "routing" || Date.now() >= session.route.expiresAt) return undefined;
 			return session.route;
+		},
+		canReuse(sessionId, route) {
+			const session = sessions.get(sessionId);
+			return session?.state === "ready" && session.route === route && !needsRenewal(route);
 		},
 		forget(sessionId) {
 			sessions.delete(sessionId);
@@ -218,7 +228,7 @@ async function select({ origin, headers, messages, hasImage, signal }: RoutingRe
 	}
 	let route: Route | undefined;
 	try {
-		route = parseRoute(await response.json(), hasImage);
+		route = parseRoute(await response.json(), url.origin, hasImage);
 	} catch {
 		signal?.throwIfAborted();
 	}
@@ -226,7 +236,7 @@ async function select({ origin, headers, messages, hasImage, signal }: RoutingRe
 	return route;
 }
 
-function parseRoute(body: unknown, withImage: boolean): Route | undefined {
+function parseRoute(body: unknown, origin: string, withImage: boolean): Route | undefined {
 	if (!isRecord(body) || !isRecord(body.selected_model)) return undefined;
 	const modelId = body.selected_model.id;
 	const { session_token: sessionToken, expires_at: expiresAt } = body;
@@ -236,6 +246,7 @@ function parseRoute(body: unknown, withImage: boolean): Route | undefined {
 	const { supported_endpoints: endpoints, capabilities } = body.selected_model;
 	const supports = isRecord(capabilities) && isRecord(capabilities.supports) ? capabilities.supports : {};
 	return {
+		origin,
 		modelId,
 		sessionToken,
 		expiresAt: expiresAt * 1_000,

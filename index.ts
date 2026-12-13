@@ -24,8 +24,8 @@ import {
 import { calculateCost, lazyStream, openAICompletionsApi, openAIResponsesApi } from "@earendil-works/pi-ai/compat";
 import { clampThinkingLevel, createProvider, getSupportedThinkingLevels, hasApi } from "@earendil-works/pi-ai/models";
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
-import type { ExtensionAPI, ExtensionContext, ExtensionVirtualModel } from "@earendil-works/pi-coding-agent";
-import { copilotOAuth } from "./auth.ts";
+import type { ExtensionAPI, ExtensionContext, ExtensionVirtualModel, ModelRoute } from "@earendil-works/pi-coding-agent";
+import { copilotOAuth, credentialBaseUrl } from "./auth.ts";
 import { DECISION_MODEL, registerAutoEffort, type AutoEffort } from "./effort.ts";
 import { createFusionRouter, FUSION_EFFORTS, type FusionEffort, type FusionRouter, type Route } from "./fusion.ts";
 import { COPILOT_HEADERS, dynamicHeaders, hasImages } from "./identity.ts";
@@ -104,6 +104,7 @@ export type CopilotCompatProvider = Provider<CopilotApi> & {
 	automaticLevels(model: Model<Api>): ModelThinkingLevel[];
 	fusionModels(): ReadonlyMap<string, Model<Api>>;
 	fusionModel(route: Route): Model<Api> | undefined;
+	canReplay(sessionId: string, route: Route, target: ModelRoute): boolean;
 	fusionLimits(): FusionLimits;
 	// Every entry this provider has, including those the credential does not allow. `getModels` lists only the
 	// allowed ones.
@@ -270,6 +271,7 @@ export function createCopilotCompatProvider(
 	// A request sees either the last published catalog or a newer credential resolved by Pi.
 	// Stage changes locally so that an abandoned refresh cannot enable the classifier.
 	const accessOf = (credential?: OAuthCredential) => ({
+		origin: credential && credentialBaseUrl(credential),
 		classifier: stringList(credential?.availableClassifierModelIds).includes(DECISION_MODEL),
 		declared: credential ? effortLevels(credential) : new Map<string, ReadonlySet<string>>(),
 		modelInfo: asRecord(credential?.modelInfo),
@@ -498,6 +500,12 @@ export function createCopilotCompatProvider(
 			if (endpoints.includes("/chat/completions") && !endpoints.includes("/responses")) listed.chatCompletions.add(modelId);
 			return routesOf(current, listed).get(modelId);
 		},
+		canReplay(sessionId, route, target) {
+			if (fusion.liveRoute(sessionId) !== route || access.origin !== route.origin) return false;
+			const current = this.fusionModel(route);
+			return current?.id === target.model.id && current.api === target.model.api &&
+				clampThinkingLevel(current, target.thinkingLevel) === target.thinkingLevel;
+		},
 		fusionLimits: () => fusionLimits,
 	};
 }
@@ -567,12 +575,22 @@ function fusionModel(
 			});
 			const model = provider.fusionModel(chosen);
 			if (!model) throw new Error("Copilot Fusion routed the session to a model this credential no longer allows");
-			if (ctx.hasUI && request.reason === "user" && ctx.model?.provider === id && ctx.model.id === effort.id) {
+			const selected = () => ctx.model?.provider === id && ctx.model.id === effort.id;
+			if (ctx.hasUI && request.reason === "user" && selected()) {
 				const current = chosen.modelId;
 				const result = !previous ? current : previous === current ? `${current} (kept)` : `${previous} → ${current}`;
 				ctx.ui.setStatus(FUSION_STATUS, `Fusion: ${result}`);
 			}
-			return routed(model);
+			const target = await routed(model);
+			if (request.reason === "direct") return target;
+			const { thinkingLevel } = request;
+			const sameEffort = auto.trackRouteEffort(request.model, model, ctx);
+			return {
+				...target,
+				canWarmCache: () =>
+					selected() && ctx.thinkingLevel === thinkingLevel && ctx.sessionManager.getSessionId() === sessionId &&
+					fusion.canReuse(sessionId, chosen) && provider.canReplay(sessionId, chosen, target) && sameEffort(),
+			};
 		},
 	};
 }
