@@ -76,6 +76,7 @@ export function copilotResponsesWebSocketFetch(
 	connectTimeoutMs = 15_000,
 	idleTimeoutMs = DEFAULT_IDLE_TIMEOUT_MS,
 	sessionId?: string,
+	canDispatchCacheWarm?: () => boolean,
 ): typeof globalThis.fetch {
 	const base = URL.parse(baseUrl);
 	if (!base || base.protocol !== "https:" || base.href !== `${base.origin}/`) {
@@ -129,9 +130,10 @@ export function copilotResponsesWebSocketFetch(
 		headers.set("X-Agent-Task-Id", randomUUID());
 		headers.set("X-Interaction-Id", randomUUID());
 
-		if (sessionId === undefined) {
+		if (sessionId === undefined || canDispatchCacheWarm !== undefined) {
+			if (!canSend(signal, canDispatchCacheWarm)) throw abortError();
 			const socket = await connect(socketUrl, headers, signal, connectTimeoutMs);
-			return exchange(socket, frame, signal, idleTimeoutMs, false, () => socket.close());
+			return exchange(socket, frame, signal, idleTimeoutMs, false, () => socket.close(), canDispatchCacheWarm);
 		}
 
 		const items = Array.isArray(body.input) ? body.input.map((item: unknown) => JSON.stringify(item)) : undefined;
@@ -196,6 +198,16 @@ function protocolError(frame: Record<string, unknown>): Error {
 function truncate(text: string, max: number): string {
 	const characters = Array.from(text);
 	return characters.length <= max ? text : `${characters.slice(0, max).join("")}…`;
+}
+
+function canSend(signal: AbortSignal, canDispatchCacheWarm?: () => boolean): boolean {
+	if (signal.aborted) return false;
+	if (canDispatchCacheWarm === undefined) return true;
+	try {
+		return canDispatchCacheWarm() === true && !signal.aborted;
+	} catch {
+		return false;
+	}
 }
 
 function abortError(): DOMException {
@@ -390,6 +402,7 @@ function exchange(
 	idleTimeoutMs: number,
 	continued: boolean,
 	done: (result: ExchangeResult) => void,
+	canDispatchCacheWarm?: () => boolean,
 ): Promise<Response> {
 	return new Promise((resolve, reject) => {
 		let state:
@@ -502,16 +515,14 @@ function exchange(
 			fail(new Error("Copilot WebSocket closed before a terminal response"), true);
 		}
 
-		// The signal can abort between the handshake and this call, after the handshake stopped listening.
-		if (signal.aborted) {
-			done({ kind: "failed" });
-			reject(abortError());
-			return;
-		}
 		socket.addEventListener("message", onMessage);
 		socket.addEventListener("error", onError);
 		socket.addEventListener("close", onClose);
 		signal.addEventListener("abort", onAbort, { once: true });
+		if (!canSend(signal, canDispatchCacheWarm)) {
+			fail(abortError());
+			return;
+		}
 		try {
 			socket.send(frame);
 		} catch {

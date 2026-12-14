@@ -67,7 +67,7 @@ export function copilotOAuth(
 		} catch {
 			signal.throwIfAborted();
 			// Keep the last successful snapshot only for the same credential and API origin.
-			if (previous && baseUrl === copilotBaseUrl(previous.access, enterpriseDomain(previous))) {
+			if (previous && baseUrl === credentialBaseUrl(previous)) {
 				const ids = previous.availableModelIds;
 				const availableModelIds = Array.isArray(ids) && ids.every((id) => typeof id === "string") ? ids : [];
 				return { ...credential, availableModelIds, ...project({ previous }) };
@@ -102,7 +102,7 @@ export function copilotOAuth(
 		},
 		toAuth: async (credential): Promise<ModelAuth> => ({
 			apiKey: credential.access,
-			baseUrl: copilotBaseUrl(credential.access, enterpriseDomain(credential)),
+			baseUrl: credentialBaseUrl(credential),
 		}),
 	};
 }
@@ -325,6 +325,10 @@ export function copilotBaseUrl(copilotToken: string | undefined, enterprise: str
 	const proxy = copilotToken?.match(/proxy-ep=([^;]+)/)?.[1];
 	if (proxy) return `https://${proxy.replace(/^proxy\./, "api.")}`;
 	return enterprise ? `https://copilot-api.${enterprise}` : DEFAULT_BASE_URL;
+}
+
+export function credentialBaseUrl(credential: OAuthCredential): string {
+	return copilotBaseUrl(credential.access, enterpriseDomain(credential));
 }
 
 function enterpriseDomain(credential: OAuthCredential): string | undefined {

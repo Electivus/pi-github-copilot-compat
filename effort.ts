@@ -460,6 +460,12 @@ export function registerAutoEffort(
 			state.temporary = { original, applied: level };
 			setLevel(level);
 		},
+		trackRouteEffort(virtual: Target, model: Target, ctx: ExtensionContext) {
+			const mode = active(ctx);
+			const selected = fixed(virtual, ctx);
+			const routed = fixed(model, ctx);
+			return () => active(ctx) === mode && fixed(virtual, ctx) === selected && fixed(model, ctx) === routed;
+		},
 		forRoute(request: RouteRequest, ctx: ExtensionContext) {
 			const state = active(ctx);
 			if (!state || fixed(request.model, ctx) || request.reason === "direct") return;
