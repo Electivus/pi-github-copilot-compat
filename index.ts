@@ -24,8 +24,8 @@ import {
 import { calculateCost, lazyStream, openAICompletionsApi, openAIResponsesApi } from "@earendil-works/pi-ai/compat";
 import { clampThinkingLevel, createProvider, getSupportedThinkingLevels, hasApi } from "@earendil-works/pi-ai/models";
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
-import type { ExtensionAPI, ExtensionContext, ExtensionVirtualModel } from "@earendil-works/pi-coding-agent";
-import { copilotOAuth } from "./auth.ts";
+import type { ExtensionAPI, ExtensionContext, ExtensionVirtualModel, ModelRoute } from "@earendil-works/pi-coding-agent";
+import { copilotOAuth, credentialBaseUrl } from "./auth.ts";
 import { DECISION_MODEL, registerAutoEffort, type AutoEffort } from "./effort.ts";
 import { createFusionRouter, FUSION_EFFORTS, type FusionEffort, type FusionRouter, type Route } from "./fusion.ts";
 import { COPILOT_HEADERS, dynamicHeaders, hasImages } from "./identity.ts";
@@ -104,6 +104,7 @@ export type CopilotCompatProvider = Provider<CopilotApi> & {
 	automaticLevels(model: Model<Api>): ModelThinkingLevel[];
 	fusionModels(): ReadonlyMap<string, Model<Api>>;
 	fusionModel(route: Route): Model<Api> | undefined;
+	canReplay(sessionId: string, route: Route, target: ModelRoute): boolean;
 	fusionLimits(): FusionLimits;
 	// Every entry this provider has, including those the credential does not allow. `getModels` lists only the
 	// allowed ones.
@@ -270,6 +271,7 @@ export function createCopilotCompatProvider(
 	// A request sees either the last published catalog or a newer credential resolved by Pi.
 	// Stage changes locally so that an abandoned refresh cannot enable the classifier.
 	const accessOf = (credential?: OAuthCredential) => ({
+		origin: credential && credentialBaseUrl(credential),
 		classifier: stringList(credential?.availableClassifierModelIds).includes(DECISION_MODEL),
 		declared: credential ? effortLevels(credential) : new Map<string, ReadonlySet<string>>(),
 		modelInfo: asRecord(credential?.modelInfo),
@@ -319,13 +321,19 @@ export function createCopilotCompatProvider(
 		const fusionHeaders = { "Copilot-Session-Token": token, "X-GitHub-Api-Version": "2026-09-21" };
 		return { ...sent, headers: { ...sent.headers, ...fusionHeaders } };
 	};
-	const webSocketOptions = <T extends StreamOptions>(model: Model<Api>, context: TranscriptContext, options?: T) => {
+	const webSocketOptions = <T extends StreamOptions & { canDispatchCacheWarm?: () => boolean }>(
+		model: Model<Api>,
+		context: TranscriptContext,
+		options?: T,
+	) => {
 		const wireId = catalogIds.get(model.id);
 		if (!wireId) throw new Error(`Unknown Copilot WebSocket model: ${model.id}`);
 		const token = sessionToken(model, options);
 		const fusionHeaders: ProviderHeaders = token === undefined ? {} : { "Copilot-Session-Token": token };
+		const warm = options?.canDispatchCacheWarm && webSocketWarm(options.canDispatchCacheWarm, options.signal);
 		return {
 			...withCopilotHeaders(context, { ...options, headers: { ...options?.headers, ...fusionHeaders } }),
+			signal: warm?.signal ?? options?.signal,
 			fetch: copilotResponsesWebSocketFetch(
 				model.baseUrl,
 				wireId,
@@ -334,6 +342,7 @@ export function createCopilotCompatProvider(
 				// A replay such as Pi's cache warm goes on a socket of its own, so it never becomes the session's
 				// continuation and the next real request still sends only its new items.
 				options?.disableContinuation ? undefined : options?.sessionId,
+				warm?.canSend,
 			),
 			maxRetries: 0,
 		};
@@ -498,6 +507,12 @@ export function createCopilotCompatProvider(
 			if (endpoints.includes("/chat/completions") && !endpoints.includes("/responses")) listed.chatCompletions.add(modelId);
 			return routesOf(current, listed).get(modelId);
 		},
+		canReplay(sessionId, route, target) {
+			if (fusion.liveRoute(sessionId) !== route || access.origin !== route.origin) return false;
+			const current = this.fusionModel(route);
+			return current?.id === target.model.id && current.api === target.model.api &&
+				clampThinkingLevel(current, target.thinkingLevel) === target.thinkingLevel;
+		},
 		fusionLimits: () => fusionLimits,
 	};
 }
@@ -567,12 +582,22 @@ function fusionModel(
 			});
 			const model = provider.fusionModel(chosen);
 			if (!model) throw new Error("Copilot Fusion routed the session to a model this credential no longer allows");
-			if (ctx.hasUI && request.reason === "user" && ctx.model?.provider === id && ctx.model.id === effort.id) {
+			const selected = () => ctx.model?.provider === id && ctx.model.id === effort.id;
+			if (ctx.hasUI && request.reason === "user" && selected()) {
 				const current = chosen.modelId;
 				const result = !previous ? current : previous === current ? `${current} (kept)` : `${previous} → ${current}`;
 				ctx.ui.setStatus(FUSION_STATUS, `Fusion: ${result}`);
 			}
-			return routed(model);
+			const target = await routed(model);
+			if (request.reason === "direct") return target;
+			const { thinkingLevel } = request;
+			const sameEffort = auto.trackRouteEffort(request.model, model, ctx);
+			return {
+				...target,
+				canWarmCache: () =>
+					selected() && ctx.thinkingLevel === thinkingLevel && ctx.sessionManager.getSessionId() === sessionId &&
+					fusion.canReuse(sessionId, chosen) && provider.canReplay(sessionId, chosen, target) && sameEffort(),
+			};
 		},
 	};
 }
@@ -835,6 +860,24 @@ function countCacheWrites(model: Model<Api>, usage: Usage, writes: CacheWrites):
 	usage.cacheWrite += unnamed;
 	if (writes.oneHour !== undefined) usage.cacheWrite1h = writes.oneHour;
 	calculateCost(model, usage);
+}
+
+// Responses classifies a rejected fetch by its signal, not by the name of the error.
+// Only the transport's refusal cancels this warm, never a route lookup or another request.
+function webSocketWarm(canDispatch: () => boolean, signal?: AbortSignal) {
+	const veto = new AbortController();
+	return {
+		signal: signal ? AbortSignal.any([signal, veto.signal]) : veto.signal,
+		canSend() {
+			try {
+				if (canDispatch() === true) return true;
+			} catch {
+				// An unavailable route also vetoes the send.
+			}
+			veto.abort();
+			return false;
+		},
+	};
 }
 
 function withCopilotHeaders<T extends StreamOptions>(context: TranscriptContext, options?: T) {

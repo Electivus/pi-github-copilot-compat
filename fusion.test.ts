@@ -23,6 +23,7 @@ import {
 	type ExtensionContext,
 	type ExtensionVirtualModel,
 	ModelRuntime,
+	type ModelRoute,
 	type ModelRouteReason,
 	SessionManager,
 	SettingsManager,
@@ -83,9 +84,12 @@ function load(settings: Record<string, unknown> = {}) {
 	const providers: Provider[] = [];
 	const virtualModels: ExtensionVirtualModel[] = [];
 	const handlers: { event: string; handler: Handler }[] = [];
+	let reroute: Handler | undefined;
 	const pi = {
 		registerFlag() {},
-		registerCommand() {},
+		registerCommand(name: string, command: { handler: Handler }) {
+			if (name === "copilot-reroute") reroute = command.handler;
+		},
 		getFlag: () => false,
 		registerProvider: (provider: Provider) => providers.push(provider),
 		registerVirtualModel: (model: ExtensionVirtualModel) => virtualModels.push(model),
@@ -93,7 +97,8 @@ function load(settings: Record<string, unknown> = {}) {
 		getSettings: () => structuredClone(settings),
 	};
 	extension(pi as unknown as ExtensionAPI);
-	return { providers, virtualModels, handlers };
+	assert.ok(reroute);
+	return { providers, virtualModels, handlers, reroute };
 }
 
 type RouteOptions = {
@@ -107,7 +112,7 @@ async function harness(
 	t: TestContext,
 	{ credential = fakeCredential(), effort = "fusion", settings = {} as Record<string, unknown> } = {},
 ) {
-	const { providers, virtualModels, handlers } = load(settings);
+	const { providers, virtualModels, handlers, reroute } = load(settings);
 	const [provider] = providers;
 	const fusion = virtualModels.find(({ id }) => id === effort);
 	assert.ok(provider && fusion);
@@ -188,8 +193,10 @@ async function harness(
 		Object.defineProperty(globalThis, "WebSocket", { value: nativeSocket });
 	});
 
-	const contextOf = (sessionId: string) =>
+	const contextOf = (sessionId: string, model?: Model<Api>, thinkingLevel?: ModelThinkingLevel) =>
 		({
+			model,
+			thinkingLevel,
 			sessionManager: { getSessionId: () => sessionId },
 			modelRegistry: {
 				async getApiKeyAndHeaders(model: Model<Api>) {
@@ -226,7 +233,7 @@ async function harness(
 				messages: context.messages,
 				signal: options.signal,
 			},
-			contextOf(sessionId),
+			contextOf(sessionId, model, options.thinkingLevel ?? "medium"),
 		);
 	const route = routeWith(fusion, selected);
 	// The other effort's virtual model, as Pi would select and route it in the same session.
@@ -261,6 +268,8 @@ async function harness(
 		selected,
 		otherSelected,
 		routeOther,
+		reroute: (sessionId: string) => reroute("", { ...contextOf(sessionId, selected), isIdle: () => true, ui: { notify() {} } }),
+		credentials,
 		models,
 		route,
 		send,
@@ -336,7 +345,7 @@ test("a user request routes through /auto and the session's request runs on the 
 	answers.push(() => selection(routed, "fake-session-token"));
 	const context = userAsks("Fix the race in the three services");
 	const chosen = await route(context, "session", { thinkingLevel: "xhigh" });
-	assert.deepEqual(Object.keys(chosen).sort(), ["model", "thinkingLevel"]);
+	assert.deepEqual(Object.keys(chosen).sort(), ["canWarmCache", "model", "thinkingLevel"]);
 	assert.equal(chosen.model.provider, provider.id);
 	assert.equal(chosen.model.id, `${routed}-ws`);
 	assert.equal(chosen.thinkingLevel, "xhigh");
@@ -456,6 +465,67 @@ test("a session routes again five minutes before its token expires, and the old 
 		[routed, "first-token"],
 		[routed, "renewed-token"],
 	]);
+});
+
+function cacheCheck(result: ModelRoute) {
+	assert.ok("canWarmCache" in result && typeof result.canWarmCache === "function", "Missing canWarmCache");
+	return result.canWarmCache;
+}
+
+for (const [effort, target] of [["fusion", claude], ["fusion-high", routed]]) {
+	test(`${effort} only confirms the current route for cache warming until renewal`, async (t) => {
+		t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+		const { answers, route, routing, compact, reroute, select, otherSelected } = await harness(t, { effort });
+		const choose = async () => {
+			answers.push(() => selection(target, "same-token"));
+			return cacheCheck(await route(userAsks("Choose"), "session"));
+		};
+		const first = await choose();
+		assert.equal(first(), true);
+		t.mock.timers.tick(day - 5 * 60_000 - 1);
+		assert.equal(first(), true);
+		t.mock.timers.tick(1);
+		assert.equal(first(), false);
+		assert.equal(routing.length, 1);
+
+		const renewed = await choose();
+		assert.equal(first(), false);
+		assert.equal(renewed(), true);
+		compact("session");
+		assert.equal(renewed(), false);
+		const replacement = await choose();
+		assert.equal(renewed(), false);
+		assert.equal(replacement(), true);
+		await reroute("session");
+		assert.equal(replacement(), false);
+		assert.equal(routing.length, 3);
+		const reselected = await choose();
+		assert.equal(replacement(), false);
+		assert.equal(reselected(), true);
+		select(otherSelected, "session");
+		assert.equal(reselected(), false);
+		assert.equal(routing.length, 4);
+	});
+}
+
+test("a cache check accepts renewed access only for the same origin, model and effort", async (t) => {
+	const levels = { [opus]: ["low", "high"] };
+	const { route, answers, credentials, models, routing } = await harness(t, {
+		credential: fakeCredential({ reasoningEffortLevels: levels }),
+	});
+	answers.push(() => selection(opus, "session-token"));
+	const target = await route(userAsks("Choose"), "session", { thinkingLevel: "low" });
+	const check = cacheCheck(target);
+	const renew = async (overrides: Partial<OAuthCredential>) => {
+		await credentials.modify(target.model.provider, async () => fakeCredential({ reasoningEffortLevels: levels, ...overrides }));
+		await models.getAuth(target.model);
+		return check();
+	};
+	assert.equal(await renew({ access: `${token}renewed` }), true);
+	assert.equal(await renew({ access: "tid=fake;proxy-ep=proxy.other.githubcopilot.test;" }), false);
+	assert.equal(await renew({ chatCompletionsModelIds: [claude] }), false);
+	assert.equal(await renew({ reasoningEffortLevels: { [opus]: ["high"] } }), false);
+	assert.equal(routing.length, 1);
 });
 
 test("a model the provider cannot reach fails the route with an error that names it, and the next request routes again", async (t) => {
