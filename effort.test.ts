@@ -103,7 +103,7 @@ async function sessionFixture(t: TestContext, opts: {
 	const routes: string[] = [];
 	const chats: string[] = [];
 	const requests: string[] = [];
-	const questions: { name: string; instructions: string; choices?: { value: string }[] }[][] = [];
+	const questions: { name: string; instructions: string; levels?: { label: string }[]; choices?: { value: string }[] }[][] = [];
 	const otherBodies: string[] = [];
 	const answers: ((request: Request) => Response | Promise<Response>)[] = [];
 	const sent: (string | undefined)[] = [];
@@ -722,6 +722,23 @@ function withEfforts(efforts = allEfforts) {
 		modelInfo: { [claude]: { name: "Haiku", efforts } },
 	});
 }
+
+test("max and xhigh routes keep VS Code's ordinary effort criteria when neither matches", async (t) => {
+	const agentDir = agentWithRoutes(t, proof, migration);
+	const { prompt, questions, answers, sent } = await sessionFixture(t, { agentDir, credential: withEfforts() });
+	await prompt("/copilot-effort auto");
+	answers.push(() => decision(0, "none"), () => decision(1, "none"), () => decision(2, "none"));
+	await prompt("Find the version number");
+	await prompt("Add a settings field and update the tests");
+	await prompt("Debug an intermittent deadlock across workers");
+	assert.deepEqual(questions[0][0].levels?.map(({ label }) => label), [
+		"Low: a trivial lookup, mechanical edit, or simple explanation.",
+		"Medium: a well-specified, multi-step task in a familiar area.",
+		"High: complex reasoning or difficult coding; ambiguous, multi-file, or earlier attempts failed.",
+	]);
+	assert.deepEqual(questions[0][1].choices?.map(({ value }) => value), ["none", "max", "xhigh"]);
+	assert.deepEqual(sent, ["low", "medium", "high"]);
+});
 
 test("effort routes persist without opting in and only matching rules override the ordinary score", async (t) => {
 	const agentDir = agentWithRoutes(t,

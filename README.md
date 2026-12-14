@@ -111,13 +111,13 @@ With context on, Copilot Decisions receives earlier requests from the active con
 
 For both effort and Fusion routing, the extension uses the question following a Pi skill block when present. Pi expands prompt templates without marking the arguments. If the text exceeds the limit and contains whitespace, the extension keeps the beginning and end with an ellipsis between them. This keeps a trailing question but can omit instructions in the middle. The chat model still receives the full prompt.
 
-The extension asks Copilot Decisions to score the work, not the length of the message. The default criteria in [effort.ts](effort.ts) are:
+The extension asks Copilot Decisions to score the work, not the length of the message. [effort.ts](effort.ts) uses the same three criteria as [VS Code's model router](https://github.com/microsoft/vscode/blob/95eb928f220c6d1a7cec3ebb0d1a942f67ec1597/src/vs/platform/agentHost/node/copilot/copilotModelRouterPicker.ts#L64-L67) for `low` through `high`:
 
-| Score | Effort | Kind of work |
+| Score | Effort | Criterion sent to Decisions |
 | --- | --- | --- |
-| 0 | `low` | Lookups, simple explanations, or mechanical edits |
-| 1 | `medium` | Well-defined tasks with several steps in a familiar area |
-| 2 | `high` | Difficult debugging, ambiguous requirements, or complex reasoning across components |
+| 0 | `low` | Low: a trivial lookup, mechanical edit, or simple explanation. |
+| 1 | `medium` | Medium: a well-specified, multi-step task in a familiar area. |
+| 2 | `high` | High: complex reasoning or difficult coding; ambiguous, multi-file, or earlier attempts failed. |
 
 The extension picks the nearest of these three levels that both Pi and the account support. A score less than 0.75 away from the previous automatic level on that model keeps that level. For example, a score of 0.74 keeps `low` and 0.75 moves it to `medium` if supported. You can select `xhigh` and `max` manually or [save effort routes](#save-effort-routes) for specific tasks. Tools, retries and short confirmations such as “continue” do not trigger another classification.
 
@@ -135,19 +135,26 @@ The account catalog must list the classifier at `/v1/decisions`. The model needs
 
 To use a different effort for a kind of task, create `copilot-effort-routes.json` in your Pi agent directory. The default path is `~/.pi/agent/copilot-effort-routes.json`. The extension does not read routes from the project. To enable automatic effort across sessions, run `/copilot-effort auto --global`. The file alone does not enable it.
 
+This example adds only `max` and `xhigh`. If neither rule matches, the default criteria for `low`, `medium`, and `high` still apply. The extension asks Decisions to use the first matching rule, so the more specific `max` rule comes first.
+
 ```json
 {
 	"routes": [
-		{ "when": "Update a changelog or correct spelling", "effort": "low" },
-		{ "when": "Design a migration across services", "effort": "xhigh" },
-		{ "when": "Prove a new algorithm correct", "effort": "max" }
+		{
+			"when": "A correctness proof for a new algorithm, or an exhaustive analysis of data loss across failure and recovery paths.",
+			"effort": "max"
+		},
+		{
+			"when": "A design with conflicting constraints across systems, or a failure that persists after several different fixes.",
+			"effort": "xhigh"
+		}
 	]
 }
 ```
 
 With automatic effort on, the extension sends **all route text** as instructions to Copilot Decisions alongside each score question. Keep secrets out of the file. The rules do not go to chat or Fusion's `/auto` endpoint. They do not select a model.
 
-The extension asks Decisions to choose the first matching rule's effort or report no match. The choice and score share one request. A match overrides the score. If the model lacks that level, the extension uses the highest supported ordinary level below it, or the lowest ordinary level available. Only an explicit match can select `xhigh` or `max` on a new decision. Without a match, the ordinary score applies.
+The choice and score share one request. A match overrides the score. If the model lacks that level, the extension uses the highest supported ordinary level below it, or the lowest ordinary level available. Only an explicit match can select `xhigh` or `max` on a new decision.
 
 Use a regular UTF-8 JSON file of at most 16 KiB, not a symlink. Include only `routes`, with up to 16 entries. Each entry takes exactly two fields. Use a nonblank `when` of at most 512 UTF-16 code units after trimming and an `effort` of `low`, `medium`, `high`, `xhigh` or `max`. Several rules can name the same effort.
 
