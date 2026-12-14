@@ -59,8 +59,11 @@ test("an explicit CLI thinking level takes precedence over the auto flag", () =>
 	assert.equal(explicitThinking(["--model", "x", "-p", "explain --thinking"]), false);
 });
 
-function decision(score: number) {
-	return Response.json({ answers: [{ type: "score", name: "effort", score, confidence: 1 }] });
+function decision(score: number, route?: string) {
+	return Response.json({ answers: [
+		{ type: "score", name: "effort", score, confidence: 1 },
+		...(route ? [{ type: "choice", name: "route", choice: route, confidence: 1, probabilities: [{ value: route, probability: 1 }] }] : []),
+	] });
 }
 
 async function sessionFixture(t: TestContext, opts: {
@@ -100,6 +103,8 @@ async function sessionFixture(t: TestContext, opts: {
 	const routes: string[] = [];
 	const chats: string[] = [];
 	const requests: string[] = [];
+	const questions: { name: string; instructions: string; levels?: { label: string }[]; choices?: { value: string }[] }[][] = [];
+	const otherBodies: string[] = [];
 	const answers: ((request: Request) => Response | Promise<Response>)[] = [];
 	const sent: (string | undefined)[] = [];
 	const errors: string[] = [];
@@ -111,7 +116,7 @@ async function sessionFixture(t: TestContext, opts: {
 			case "/v1/decisions": {
 				const body = await request.json();
 				assert.equal(body.model, DECISION_MODEL);
-				assert.equal(body.questions.length, 1);
+				questions.push(body.questions);
 				requests.push(body.input);
 				const answer = answers.shift();
 				assert.ok(answer, "extra classification");
@@ -119,6 +124,7 @@ async function sessionFixture(t: TestContext, opts: {
 			}
 			case "/auto": {
 				const route = await request.json();
+				otherBodies.push(JSON.stringify(route));
 				routes.push(route.prompt);
 				if (opts.routeReply) return opts.routeReply(route);
 				return Response.json({
@@ -128,6 +134,7 @@ async function sessionFixture(t: TestContext, opts: {
 			case "/chat/completions": {
 				const body = await request.json();
 				chats.push(body.messages.findLast((m: { role: string }) => m.role === "user").content[0].text);
+				otherBodies.push(JSON.stringify(body));
 				sent.push(body.reasoning_effort);
 				if (sent.length === (opts.retryAt ?? (opts.retry ? 1 : 0))) return new Response("busy", { status: 503 });
 				const read = opts.read && sent.length === 1 ? "example.txt" : opts.reads?.shift();
@@ -199,7 +206,10 @@ async function sessionFixture(t: TestContext, opts: {
 		assert.deepEqual(errors, []);
 		return enabled;
 	};
-	return { session, prompt, statuses, routes, chats, queryAutoEffort, settingsManager, requests, answers, sent, credentials, modelRuntime, notifications };
+	return {
+		session, prompt, statuses, routes, chats, queryAutoEffort, settingsManager, requests, questions, otherBodies,
+		answers, sent, credentials, modelRuntime, notifications,
+	};
 }
 
 test("the effort query replies synchronously for the active parent session and eligible child models", async (t) => {
@@ -695,6 +705,212 @@ test("the Fusion footer drops the previous automatic effort when the next model 
 	}
 });
 
+const routeFile = "copilot-effort-routes.json";
+const allEfforts = [...levels, "xhigh", "max"];
+const migration = { when: "Design a migration", effort: "xhigh" };
+const proof = { when: "Prove an invariant", effort: "max" };
+
+function agentWithRoutes(t: TestContext, ...routes: { when: string; effort: string }[]) {
+	const agentDir = sharedAgentDir(t);
+	writeFileSync(join(agentDir, routeFile), JSON.stringify({ routes }));
+	return agentDir;
+}
+
+function withEfforts(efforts = allEfforts) {
+	return account({
+		reasoningEffortLevels: { [claude]: efforts },
+		modelInfo: { [claude]: { name: "Haiku", efforts } },
+	});
+}
+
+test("max and xhigh routes keep VS Code's ordinary effort criteria when neither matches", async (t) => {
+	const agentDir = agentWithRoutes(t, proof, migration);
+	const { prompt, questions, answers, sent } = await sessionFixture(t, { agentDir, credential: withEfforts() });
+	await prompt("/copilot-effort auto");
+	answers.push(() => decision(0, "none"), () => decision(1, "none"), () => decision(2, "none"));
+	await prompt("Find the version number");
+	await prompt("Add a settings field and update the tests");
+	await prompt("Debug an intermittent deadlock across workers");
+	assert.deepEqual(questions[0][0].levels?.map(({ label }) => label), [
+		"Low: a trivial lookup, mechanical edit, or simple explanation.",
+		"Medium: a well-specified, multi-step task in a familiar area.",
+		"High: complex reasoning or difficult coding; ambiguous, multi-file, or earlier attempts failed.",
+	]);
+	assert.deepEqual(questions[0][1].choices?.map(({ value }) => value), ["none", "max", "xhigh"]);
+	assert.deepEqual(sent, ["low", "medium", "high"]);
+});
+
+test("effort routes persist without opting in and only matching rules override the ordinary score", async (t) => {
+	const agentDir = agentWithRoutes(t,
+		{ when: "  Design a migration  ", effort: "xhigh" }, { when: "Review a protocol", effort: "xhigh" },
+		{ when: "Prove correctness", effort: "max" }, { when: "Change a label", effort: "low" },
+		{ when: "Split a file", effort: "medium" }, { when: "Audit a plan", effort: "high" },
+	);
+	await t.test("disabled", async (t) => {
+		const { prompt, requests, notifications } = await sessionFixture(t, { agentDir, credential: withEfforts() });
+		await prompt("/copilot-effort status");
+		assert.equal(notifications.at(-1)?.message, `Copilot automatic effort off. Global default off.\n${optionsOff}\nEffort routes: 6 (xhigh, max, low, medium, high).`);
+		await prompt("Prove this");
+		assert.deepEqual(requests, []);
+		await prompt("/copilot-effort auto --global");
+	});
+	await t.test("restart and reload", async (t) => {
+		const { session, prompt, requests, questions, answers, sent } = await sessionFixture(t, { agentDir, credential: withEfforts() });
+		writeFileSync(join(agentDir, routeFile), '{"routes":[]}');
+		for (const effort of [...allEfforts, "none"]) {
+			answers.push(() => decision(2, effort));
+			await prompt(`Work on ${effort}`);
+			if (effort === "max") await prompt("Continue");
+		}
+		assert.deepEqual(sent, [...allEfforts, "max", "high"]);
+		assert.equal(session.thinkingLevel, "high");
+		assert.equal(requests.length, 6);
+		assert.equal(requests[0], JSON.stringify({ request: "Work on low" }));
+		assert.deepEqual(questions[0].map((q) => q.name), ["effort", "route"]);
+		assert.match(questions[0][1].instructions, /"Design a migration".*Review a protocol.*Prove correctness/);
+		await session.reload();
+		answers.push(() => decision(0));
+		await prompt("A new request");
+		assert.equal(questions.at(-1)?.length, 1);
+		assert.equal(sent.at(-1), "low");
+	});
+});
+
+test("invalid effort routes are ignored as a whole without disclosing the file", async (t) => {
+	const valid = { when: "private instruction", effort: "max" };
+	for (const [name, contents] of [
+		["malformed", '{"private instruction"'],
+		["invalid effort", JSON.stringify({ routes: [valid, { ...valid, effort: "minimal" }] })],
+		["blank", JSON.stringify({ routes: [{ ...valid, when: "  " }] })],
+		["long condition", JSON.stringify({ routes: [{ ...valid, when: "a".repeat(513) }] })],
+		["too many", JSON.stringify({ routes: Array(17).fill(valid) })],
+		["oversized", " ".repeat(16385) + '{"routes":[]}'],
+		["symlink", JSON.stringify({ routes: [valid] })],
+	]) {
+		await t.test(name, async (t) => {
+			const agentDir = sharedAgentDir(t);
+			const file = join(agentDir, routeFile);
+			writeFileSync(name === "symlink" ? file + ".target" : file, contents);
+			if (name === "symlink") symlinkSync(file + ".target", file);
+			const warning = t.mock.method(console, "error", () => {});
+			const { prompt, notifications, questions, answers, sent } = await sessionFixture(t, { agentDir, credential: withEfforts() });
+			assert.deepEqual(warning.mock.calls.map((call) => call.arguments), [["Invalid copilot-effort-routes.json. Ignoring all effort routes."]]);
+			await prompt("/copilot-effort status");
+			assert.equal(notifications.at(-1)?.type, "warning");
+			assert.doesNotMatch(notifications.at(-1)?.message ?? "", /private instruction/);
+			await prompt("/copilot-effort auto");
+			answers.push(() => decision(2));
+			await prompt("A task");
+			assert.deepEqual(sent, ["high"]);
+			assert.equal(questions[0].length, 1);
+		});
+	}
+});
+
+test("continuations keep the matched effort but a failed new decision cannot inherit it", async (t) => {
+	for (const modelId of [claude, "fusion-high"]) {
+		await t.test(modelId, async (t) => {
+			const agentDir = agentWithRoutes(t, proof);
+			const { prompt, answers, requests, sent } = await sessionFixture(t, {
+				agentDir, modelId, credential: withEfforts(), args: ["--copilot-auto-effort"],
+			});
+			answers.push(() => decision(0, "max"), () => new Response("", { status: 503 }));
+			await prompt("Prove that the algorithm terminates");
+			await prompt("Continue");
+			await prompt("Find the README");
+			await prompt("Continue");
+			assert.deepEqual(sent, ["max", "max", "high", "high"]);
+			assert.equal(requests.length, 2);
+		});
+	}
+});
+
+test("a failed first decision on a sparse model cannot round the session default up to max", async (t) => {
+	for (const modelId of [claude, "fusion"]) {
+		await t.test(modelId, async (t) => {
+			const agentDir = agentWithRoutes(t, proof);
+			const { prompt, answers, sent } = await sessionFixture(t, {
+				agentDir, modelId, credential: withEfforts(["low", "max"]), args: ["--copilot-auto-effort"],
+			});
+			answers.push(() => new Response("", { status: 503 }));
+			await prompt("Continue");
+			await prompt("Find the README");
+			assert.deepEqual(sent, ["low", "low"]);
+		});
+	}
+});
+
+test("a Fusion retry cannot promote a routed level after the account catalog changes", async (t) => {
+	for (const [remaining, expected] of [
+		[["low", "high", "max"], ["xhigh", "high"]],
+		[["xhigh"], ["xhigh", "xhigh"]],
+		[["max"], ["xhigh"]],
+	] as const) {
+		await t.test(remaining.join("/"), async (t) => {
+			const agentDir = agentWithRoutes(t, migration);
+			const { prompt, answers, requests, sent, credentials, session } = await sessionFixture(t, {
+				agentDir, modelId: "fusion", credential: withEfforts(), retry: true,
+			});
+			const fetch = globalThis.fetch;
+			t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+				const response = await fetch(input, init);
+				if (response.status === 503) await credentials.modify(id, async () => withEfforts([...remaining]));
+				return response;
+			});
+			await prompt("/copilot-effort auto");
+			answers.push(() => decision(2, "xhigh"));
+			await prompt("Plan the migration");
+			assert.deepEqual(sent, expected);
+			assert.equal(requests.length, 1);
+			const reply = session.messages.findLast((message) => message.role === "assistant");
+			if (expected.length === 1) assert.match(reply?.errorMessage ?? "", /Select a thinking level manually/);
+			else assert.equal(reply?.stopReason, "stop");
+		});
+	}
+});
+
+test("ordinary scores, unknown choices and tools never raise effort to a routed level", async (t) => {
+	const agentDir = agentWithRoutes(t, migration);
+	const { prompt, answers, questions, sent } = await sessionFixture(t, {
+		agentDir, credential: withEfforts(["low", "xhigh", "max"]), reads: ["missing", "missing"], retryAt: 4,
+	});
+	await prompt("/copilot-effort auto");
+	answers.push(() => decision(2, "none"), () => decision(0, "xhigh"), () => decision(2, "max"), () => decision(3, "xhigh"));
+	await prompt("Explain the test");
+	await prompt("Design a migration");
+	await prompt("An ordinary change");
+	await prompt("Bad score");
+	assert.deepEqual(sent, ["low", "low", "low", "xhigh", "xhigh", "low", "low"]);
+	assert.equal(questions.length, 4);
+	assert.deepEqual(questions[0][1].choices?.map(({ value }) => value), ["none", "xhigh"]);
+});
+
+test("Fusion reuses a routed rise on the final model without promoting unsupported xhigh to max", async (t) => {
+	for (const effort of ["xhigh", "max"]) {
+		await t.test(effort, async (t) => {
+			const agentDir = agentWithRoutes(t, { ...migration, effort });
+			const supported = ["low", "max"];
+			let checks = 0;
+			const { prompt, answers, sent, requests, routes, otherBodies } = await sessionFixture(t, {
+				agentDir, args: autoEarly, modelId: "fusion",
+				credential: {
+					...twoModels(), reasoningEffortLevels: { [claude]: [...levels], [secondModel]: supported },
+					modelInfo: { [claude]: { name: "Haiku", efforts: [...levels] }, [secondModel]: { name: "Sonnet", efforts: supported } },
+				},
+				routeReply: () => ++checks === 3 ? modelCard(secondModel, 0.9) : modelCard(),
+			});
+			answers.push(() => decision(1, "none"), () => decision(1, "none"), () => decision(0, effort));
+			await prompt("One");
+			await prompt("Two");
+			await prompt("Migrate the service");
+			assert.deepEqual(routes, ["One", "Two", "Migrate the service"]);
+			assert.equal(requests.length, 3);
+			assert.deepEqual(sent, ["medium", "medium", effort === "max" ? "max" : "low"]);
+			assert.doesNotMatch(otherBodies.join(""), /Design a migration/);
+		});
+	}
+});
+
 test("a strong effort increase can check Fusion early and reuses one decision on the resulting model", async (t) => {
 	for (const modelId of ["fusion", "fusion-high"]) {
 		await t.test(modelId, async (t) => {
@@ -957,12 +1173,13 @@ test("a queued request sees the earlier prompt once even when the first request 
 });
 
 test("the classifier sees only the bounded current text, never previous messages", async (t) => {
-	const { prompt, requests, answers, sent } = await sessionFixture(t);
+	const { prompt, requests, questions, answers, sent } = await sessionFixture(t);
 	await prompt("earlier user data");
 	await prompt("/copilot-effort auto");
 	answers.push(() => decision(1), () => decision(1));
 	await prompt("a".repeat(4020));
 	await prompt("b".repeat(3999) + "🔍");
+	assert.deepEqual(questions.map((qs) => qs.length), [1, 1]);
 	assert.deepEqual(requests.map((r) => JSON.parse(r)), [{ request: "a".repeat(4000) }, { request: "b".repeat(3999) }]);
 	assert.deepEqual(sent, ["high", "medium", "medium"]);
 });
@@ -1109,12 +1326,13 @@ test("a tool result and a retry keep the level without another classification", 
 test("automatic effort works with both in-history and request-wide WebSocket effort", async (t) => {
 	for (const wire of [luna, "gpt-5.6-luna"]) {
 		await t.test(wire, async (t) => {
+			const agentDir = agentWithRoutes(t, migration, proof);
 			const { session, prompt, requests, answers } = await sessionFixture(t, {
-				modelId: `${wire}-ws`,
+				agentDir, modelId: `${wire}-ws`,
 				credential: account({
 					webSocketModelIds: [wire],
 					availableModelIds: [wire],
-					modelInfo: { [wire]: { name: "Luna", efforts: [...levels] } },
+					modelInfo: { [wire]: { name: "Luna", efforts: allEfforts } },
 				}),
 			});
 			const fields: string[] = [];
@@ -1141,19 +1359,22 @@ test("automatic effort works with both in-history and request-wide WebSocket eff
 				Object.defineProperty(globalThis, "WebSocket", { value: original });
 			});
 			await prompt("/copilot-effort auto");
-			answers.push(() => decision(0), () => decision(2));
+			answers.push(() => decision(0, "none"), () => decision(2, "none"), () => decision(0, "xhigh"), () => decision(0, "max"));
 			await prompt("Identify the current branch");
 			await prompt("Diagnose a distributed race");
 			await prompt("Pode seguir com isso");
-			assert.equal(requests.length, 2);
+			await prompt("Design a migration");
+			await prompt("Prove an invariant");
+			const expected = ["low", "high", "high", "xhigh", "max"];
+			assert.equal(requests.length, 4);
 			assert.equal(session.thinkingLevel, "high");
-			assert.deepEqual(session.messages.filter((m) => m.role === "assistant").map((m) => m.stopReason), ["stop", "stop", "stop"]);
+			assert.deepEqual(session.messages.filter((m) => m.role === "assistant").map((m) => m.stopReason), expected.map(() => "stop"));
 			if (wire === luna) {
-				assert.deepEqual(updates, ["low", "high", "high"]);
+				assert.deepEqual(updates, expected);
 				assert.equal(new Set(fields).size, 1);
 			} else {
-				assert.deepEqual(updates, [undefined, undefined, undefined]);
-				assert.deepEqual(fields, ["low", "high", "high"]);
+				assert.deepEqual(updates, expected.map(() => undefined));
+				assert.deepEqual(fields, expected);
 			}
 		});
 	}

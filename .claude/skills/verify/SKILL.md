@@ -60,6 +60,6 @@ The driver closes its child's stdin, waits for exit, and removes only its own `w
 
 ## Helpers
 
-[drive.mjs](drive.mjs) starts the local `node_modules/.bin/pi` with `--mode rpc --no-session` over private pipes. It creates an empty home and agent directory, then seeds a synthetic catalog in the temporary `auth.json`. Only the defaults journey shares that profile across restarts.
+[drive.mjs](drive.mjs) starts the local `node_modules/.bin/pi` with `--mode rpc --no-session` over private pipes. It creates an empty home and agent directory, then seeds a synthetic catalog in the temporary `auth.json`. The effort and defaults journeys reuse that profile across restarts.
 
 `--offline` disables Pi's startup checks, not inference. The driver uses `node --import` with [offline.mjs](offline.mjs) to block socket connections before startup. It passes the same file to Pi with `-e` to supply Decisions, Fusion, and Chat Completions replies after Pi initializes HTTP. Run the fixture only through the driver. Do not substitute the live probes in `scripts/`.
