@@ -23,7 +23,7 @@ Run `.claude/skills/verify/drive.mjs effort`.
 - **Classify.** Send `Rename a local variable`. Expect one `/v1/decisions` request for `gpt-6-luna-decisions`, then one `/chat/completions` request at `low`. The Haiku reply must record `low`. After settlement, `get_state` must show `high`.
 - **Disable.** Send `/copilot-effort off`, then `Use my manual level`. Expect only a chat request at `high` and a reply at `high`. The marker list must stay empty.
 - **Route on a direct model.** Create `copilot-effort-routes.json` in the disposable agent directory with an `xhigh` rule for migrations and a `max` rule for proofs. Restart Pi. Check that automatic effort is still off, then run `/copilot-effort auto --global`. Send `Plan a database migration`. Expect one decision and one Haiku request at `xhigh`. Check that Pi restores the starting level.
-- **Route on Fusion.** Restart Pi with the same profile. Select `fusion` and send `Prove this sort is stable`. Expect one `/auto` on the `balance` tier, one decision, and one Haiku request at `max`.
+- **Route on Fusion.** Restart Pi with the same profile. Select `fusion` and send `Prove this sort is stable`. Repeat on `fusion-long`. Each time, expect one `/auto` on the `balance` tier, one decision, and one Haiku request at `max`.
 
 ## Gotchas
 

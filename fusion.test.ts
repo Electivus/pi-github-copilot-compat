@@ -292,7 +292,7 @@ const stopped = (reply: AssistantMessage) =>
 
 const cannotReach = /Copilot Fusion picked mai-code-2-flash, which this provider cannot reach/;
 
-test("the extension registers the provider, a fusion virtual model and its handlers, and the provider lists no fusion", async (t) => {
+test("the extension registers the Fusion virtual models and their handlers outside the provider's model list", async (t) => {
 	const { providers, virtualModels, handlers } = load();
 	assert.equal(providers.length, 1);
 	assert.equal(providers[0].id, "github-copilot-compat");
@@ -301,6 +301,8 @@ test("the extension registers the provider, a fusion virtual model and its handl
 		[
 			["fusion", "Copilot Fusion (Standard)"],
 			["fusion-high", "Copilot Fusion (High)"],
+			["fusion-long", "Copilot Fusion (Standard) (long context)"],
+			["fusion-high-long", "Copilot Fusion (High) (long context)"],
 		],
 	);
 	const [fusion, high] = virtualModels;
@@ -649,6 +651,59 @@ test("a Chat Completions pick with a -long entry runs on its plain entry", async
 	const chosen = await route(userAsks("Hello"), "session");
 	assert.equal(chosen.model.id, claude);
 	assert.equal(chosen.model.contextWindow, 200_000);
+});
+
+test("fusion-long uses the long chat entry's saved level within the levels Copilot declares", async (t) => {
+	const credential = fakeCredential({
+		availableModelIds: [other, routed, sonnet],
+		chatCompletionsModelIds: [sonnet],
+		contextWindows: { [sonnet]: { full: 872_000, recommended: 200_000 } },
+		reasoningEffortLevels: { [sonnet]: ["low", "high"] },
+	});
+	const settings = { modelThinkingLevels: { [`github-copilot-compat/${sonnet}-long`]: "medium" } };
+	const { route, models, credentials, catalogModel, answers, routing, runs, requests } = await harness(t, {
+		effort: "fusion-long", credential, settings,
+	});
+	await models.refresh({ allowNetwork: false });
+	answers.push(() => selection(sonnet, "chat-token"));
+	const context = userAsks("Hello");
+	const chosen = await route(context, "session", { thinkingLevel: "low" });
+	assert.equal(chosen.model.id, `${sonnet}-long`);
+	assert.equal(chosen.model.contextWindow, 872_000);
+	assert.equal(chosen.thinkingLevel, "high");
+	const canWarm = cacheCheck(chosen);
+	assert.equal(canWarm(), true);
+	const direct = await route(context, "session", { reason: "direct", thinkingLevel: "low" });
+	assert.equal(direct.model.id, chosen.model.id);
+	assert.equal(direct.thinkingLevel, "high");
+	const options = { sessionId: "session", reasoning: chosen.thinkingLevel };
+	stopped(await models.completeSimple(catalogModel(chosen.model.id), context, options));
+	assert.deepEqual(routing.map(({ body }) => body), [{ prompt: "Hello", tier: "balance", fusion: true }]);
+	assert.deepEqual(runs(), [[sonnet, "chat-token"]]);
+	assert.equal(requests[0].effort, "high");
+
+	await credentials.modify(chosen.model.provider, async () => ({
+		...credential, contextWindows: { [sonnet]: { full: 200_000 } },
+	}));
+	await models.refresh({ allowNetwork: false });
+	assert.equal(canWarm(), false);
+});
+
+test("fusion-high-long uses the long WebSocket entry when available and the plain one otherwise", async (t) => {
+	const credential = fakeCredential(catalogSizes);
+	const { route, send, models, answers, routing, runs } = await harness(t, { effort: "fusion-high-long", credential });
+	await models.refresh({ allowNetwork: false });
+	const context = userAsks("Hello");
+	for (const [pick, entry, size] of [[routed, `${routed}-ws-long`, 300_000], [other, `${other}-ws`, 400_000]] as const) {
+		answers.push(() => selection(pick, `token-${pick}`));
+		const chosen = await route(context, pick);
+		assert.equal(chosen.model.id, entry);
+		assert.equal(chosen.model.contextWindow, size);
+		assert.equal(cacheCheck(chosen)(), true);
+		stopped(await send(entry, context, pick));
+	}
+	assert.deepEqual(routing[0].body, { prompt: "Hello", tier: "intelligence", fusion: true });
+	assert.deepEqual(runs(), [[routed, `token-${routed}`], [other, `token-${other}`]]);
 });
 
 const levelCases: [declared: string[], [level: ModelThinkingLevel, nearest: ModelThinkingLevel][]][] = [
@@ -1425,8 +1480,7 @@ test("selecting another model while the routing call runs keeps its result from 
 	]);
 });
 
-// A Pi session whose selection is `fusion`, with the extension loaded by Pi itself. Nothing reaches the network.
-async function fusionSession(t: TestContext, credential: OAuthCredential) {
+async function fusionSession(t: TestContext, credential: OAuthCredential, effort = "fusion") {
 	t.mock.method(globalThis, "fetch", async () => assert.fail("Unexpected network request"));
 	const root = mkdtempSync(join(tmpdir(), "fusion-limits-"));
 	t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -1448,7 +1502,7 @@ async function fusionSession(t: TestContext, credential: OAuthCredential) {
 			noContextFiles: true,
 		},
 	});
-	const model = modelRuntime.getModel("github-copilot-compat", "fusion");
+	const model = modelRuntime.getModel("github-copilot-compat", effort);
 	assert.ok(model);
 	const { session } = await createAgentSessionFromServices({
 		services,
@@ -1461,11 +1515,12 @@ async function fusionSession(t: TestContext, credential: OAuthCredential) {
 		session,
 		// What Pi shows before the first reply: the context usage's window and the selection's output limit.
 		limits: () => [session.getContextUsage()?.contextWindow, session.model?.maxTokens],
-		// Registrations of `fusion`. Every refresh that registers it registers `fusion-high` with the same limits.
-		registrations: () => {
+		registrations: (selection = effort) => {
 			const ids = registrations.mock.calls.map(({ arguments: [model] }) => (model as { id: string }).id);
-			assert.equal(ids.filter((id) => id === "fusion-high").length, ids.filter((id) => id === "fusion").length);
-			return ids.filter((id) => id === "fusion").length;
+			const count = (modelId: string) => ids.filter((id) => id === modelId).length;
+			assert.equal(count("fusion-high"), count("fusion"));
+			assert.equal(count("fusion-high-long"), count("fusion-long"));
+			return count(selection);
 		},
 		storeCredential: (next: OAuthCredential) => credentials.modify("github-copilot-compat", async () => next),
 		refresh: () => modelRuntime.refresh({ allowNetwork: false }),
@@ -1487,6 +1542,23 @@ test("before the first reply, fusion has the smallest catalog limits of the -ws 
 	for (let i = 0; i < 3; i++) await refresh();
 	assert.deepEqual(limits(), [150_000, 64_000]);
 	assert.equal(registrations(), 2);
+});
+
+test("a change to the full window alone updates both long Fusion limits before the first reply", async (t) => {
+	const { limits, registrations, storeCredential, refresh } = await fusionSession(t, fakeCredential(catalogSizes), "fusion-high-long");
+	assert.deepEqual(limits(), [300_000, 64_000]);
+	const plain = registrations("fusion");
+	const long = registrations();
+	await storeCredential(fakeCredential({
+		...catalogSizes,
+		contextWindows: { ...catalogSizes.contextWindows, [routed]: { full: 500_000, recommended: 150_000 } },
+	}));
+	await refresh();
+	assert.deepEqual(limits(), [400_000, 64_000]);
+	assert.equal(registrations(), long + 1);
+	assert.equal(registrations("fusion"), plain);
+	await refresh();
+	assert.equal(registrations(), long + 1);
 });
 
 test("each refresh that reads a new catalog updates the selected fusion once, and the next refresh registers nothing", async (t) => {

@@ -20,7 +20,7 @@ Preconditions: Doctor passes. The fixture gives Haiku two context sizes and Luna
 
 Run `.claude/skills/verify/drive.mjs models`.
 
-- **List.** Compare the CLI table with `get_available_models`. Both must offer exactly `claude-haiku-5.5`, `claude-haiku-5.5-long`, `gpt-6-luna-ws`, `fusion`, and `fusion-high` for this provider.
+- **List.** Compare the CLI table with `get_available_models`. Both must offer exactly `claude-haiku-5.5`, `claude-haiku-5.5-long`, `gpt-6-luna-ws`, `fusion`, `fusion-long`, `fusion-high`, and `fusion-high-long` for this provider.
 - **Start.** Check `get_state` after the fuzzy selection. Expect plain Haiku with a 100,000-token window. `get_available_thinking_levels` must return only `low`, `medium`, and `high`.
 - **Switch.** Select `claude-haiku-5.5-long`, then `gpt-6-luna-ws`. After each selection, `get_state` must show the requested ID and a window of 175,000 and 272,000 tokens, respectively. Expect no requests.
 

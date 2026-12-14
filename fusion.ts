@@ -8,11 +8,14 @@ export const FUSION_MODEL_ID = "fusion";
 // one from `intelligence` as Fusion (High); it rejects `efficiency` with `fusion: true`.
 export type FusionTier = "balance" | "intelligence";
 
-export type FusionEffort = { id: string; name: string; tier: FusionTier };
+export type FusionContext = "recommended" | "long";
+export type FusionEffort = { id: string; name: string; tier: FusionTier; context: FusionContext };
 
 export const FUSION_EFFORTS: readonly FusionEffort[] = [
-	{ id: FUSION_MODEL_ID, name: "Copilot Fusion (Standard)", tier: "balance" },
-	{ id: "fusion-high", name: "Copilot Fusion (High)", tier: "intelligence" },
+	{ id: FUSION_MODEL_ID, name: "Copilot Fusion (Standard)", tier: "balance", context: "recommended" },
+	{ id: "fusion-high", name: "Copilot Fusion (High)", tier: "intelligence", context: "recommended" },
+	{ id: "fusion-long", name: "Copilot Fusion (Standard) (long context)", tier: "balance", context: "long" },
+	{ id: "fusion-high-long", name: "Copilot Fusion (High) (long context)", tier: "intelligence", context: "long" },
 ];
 
 // Some corporate proxies block a large upload on every path except /chat/completions.

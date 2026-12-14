@@ -27,7 +27,7 @@ import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
 import type { ExtensionAPI, ExtensionContext, ExtensionVirtualModel, ModelRoute } from "@earendil-works/pi-coding-agent";
 import { copilotOAuth, credentialBaseUrl } from "./auth.ts";
 import { DECISION_MODEL, registerAutoEffort, type AutoEffort } from "./effort.ts";
-import { createFusionRouter, FUSION_EFFORTS, type FusionEffort, type FusionRouter, type Route } from "./fusion.ts";
+import { createFusionRouter, FUSION_EFFORTS, type FusionContext, type FusionEffort, type FusionRouter, type Route } from "./fusion.ts";
 import { COPILOT_HEADERS, dynamicHeaders, hasImages } from "./identity.ts";
 import { withinBodyLimit } from "./images.ts";
 import {
@@ -93,6 +93,7 @@ export const QUOTA_STATUS_KEY = "copilot-quota";
 const name = "GitHub Copilot (Chat Completions / WebSocket)";
 
 type FusionLimits = Pick<Model<Api>, "contextWindow" | "maxTokens">;
+type FusionLimitsByContext = Record<FusionContext, FusionLimits>;
 
 // Copilot model IDs a credential allows on each route.
 type Routes = { chatCompletions: ReadonlySet<string>; webSocket: ReadonlySet<string> };
@@ -102,10 +103,10 @@ const noRoutes: Routes = { chatCompletions: new Set(), webSocket: new Set() };
 export type CopilotCompatProvider = Provider<CopilotApi> & {
 	refreshModels: NonNullable<Provider<CopilotApi>["refreshModels"]>;
 	automaticLevels(model: Model<Api>): ModelThinkingLevel[];
-	fusionModels(): ReadonlyMap<string, Model<Api>>;
-	fusionModel(route: Route): Model<Api> | undefined;
-	canReplay(sessionId: string, route: Route, target: ModelRoute): boolean;
-	fusionLimits(): FusionLimits;
+	fusionModels(context?: FusionContext): ReadonlyMap<string, Model<Api>>;
+	fusionModel(route: Route, context: FusionContext): Model<Api> | undefined;
+	canReplay(sessionId: string, route: Route, target: ModelRoute, context: FusionContext): boolean;
+	fusionLimits(): FusionLimitsByContext;
 	// Every entry this provider has, including those the credential does not allow. `getModels` lists only the
 	// allowed ones.
 	catalogModels(): readonly Model<Api>[];
@@ -114,13 +115,18 @@ export type CopilotCompatProvider = Provider<CopilotApi> & {
 const FUSION_STATUS = "copilot-fusion";
 
 export default function (pi: ExtensionAPI) {
-	// One router per Fusion effort. Selecting one effort ends the other's route, so at most one holds a session.
 	const efforts = FUSION_EFFORTS.map((effort) => ({ effort, router: createFusionRouter(effort.tier) }));
 	const provider = createCopilotCompatProvider({
 		liveRoute: (sessionId) => efforts.map(({ router }) => router.liveRoute(sessionId)).find(Boolean),
 	});
+	let registered: FusionLimitsByContext | undefined;
 	const registerFusion = () => {
+		const previous = registered;
+		registered = provider.fusionLimits();
 		for (const { effort, router } of efforts) {
+			const before = previous?.[effort.context];
+			const limits = registered[effort.context];
+			if (before?.contextWindow === limits.contextWindow && before.maxTokens === limits.maxTokens) continue;
 			pi.registerVirtualModel(fusionModel(provider, router, limits, effort, savedLevel, auto));
 		}
 	};
@@ -131,16 +137,12 @@ export default function (pi: ExtensionAPI) {
 		return THINKING_LEVELS.find((known) => known === level);
 	};
 	const auto = registerAutoEffort(pi, provider, savedLevel);
-	let limits = provider.fusionLimits();
 	pi.registerProvider({
 		...provider,
 		// Pi copies a virtual model's limits when it registers it, so a refresh that changes them registers it again.
 		// Registering makes Pi refresh again, which finds the same limits.
 		async refreshModels(context) {
 			await provider.refreshModels(context);
-			const next = provider.fusionLimits();
-			if (next.contextWindow === limits.contextWindow && next.maxTokens === limits.maxTokens) return;
-			limits = next;
 			registerFusion();
 		},
 	});
@@ -350,22 +352,23 @@ export function createCopilotCompatProvider(
 	let current = modelsFor(catalogLimitsOf(undefined));
 	// A model this provider serves over Responses runs on the WebSocket or not at all: `mai-code-2-flash` also
 	// lists /chat/completions and answers 400 there. A Chat Completions entry has the levels its requests accept.
-	const routesOf = (models: readonly Model<Api>[], allowed: Routes) =>
-		new Map(
+	const routesOf = (models: readonly Model<Api>[], allowed: Routes, context: FusionContext = "recommended") => {
+		const variant = fusionVariant(models, context);
+		return new Map(
 			models.flatMap((model): [string, Model<Api>][] => {
 				const wireId = catalogId(model.id);
 				if (responsesIds.has(wireId)) {
-					return model.id === `${wireId}-ws` && allowed.webSocket.has(wireId) ? [[wireId, model]] : [];
+					return model.id === `${wireId}-ws` && allowed.webSocket.has(wireId) ? [[wireId, variant(model)]] : [];
 				}
-				return model.id === wireId && allowed.chatCompletions.has(wireId) ? [[wireId, forRequest(model)]] : [];
+				return model.id === wireId && allowed.chatCompletions.has(wireId) ? [[wireId, forRequest(variant(model))]] : [];
 			}),
 		);
-	// Before the first reply, `fusion` has the smallest limits of the `-ws` entries it can route to. Without a
-	// credential that allows one, it has those of every plain `-ws` entry.
-	const fusionLimitsOf = (models: readonly Model<Api>[], credential: Credential | undefined): FusionLimits => {
+	};
+	const fusionLimitsOf = (models: readonly Model<Api>[], credential: Credential | undefined): FusionLimitsByContext => {
 		const allowed = credential?.type === "oauth" ? allowedRoutes(credential) : noRoutes;
 		const reachable = [...routesOf(models, allowed).values()].filter((model) => hasApi(model, "openai-responses"));
-		return smallestLimits(reachable.length > 0 ? reachable : plainWebSocketModels(models));
+		const plain = reachable.length > 0 ? reachable : plainWebSocketModels(models);
+		return { recommended: smallestLimits(plain), long: smallestLimits(plain.map(fusionVariant(models, "long"))) };
 	};
 	let fusionLimits = fusionLimitsOf(current, undefined);
 	const allowedModels = <M extends Model<Api>>(models: readonly M[], next: typeof access): M[] => {
@@ -495,21 +498,21 @@ export function createCopilotCompatProvider(
 				},
 			});
 		},
-		fusionModels: () => routesOf(current, access.routes),
+		fusionModels: (context) => routesOf(current, access.routes, context),
 		// The credential's catalog is read at sign-in and refresh. When it does not list the routed model, the model
 		// /auto returns can still show that it takes the one API this provider has an entry for, as VS Code reads it.
-		fusionModel(route) {
+		fusionModel(route, context) {
 			const { modelId, endpoints } = route;
-			const allowed = routesOf(current, access.routes).get(modelId);
+			const allowed = this.fusionModels(context).get(modelId);
 			if (allowed || !endpoints || route.toolCalls === false) return allowed;
 			const listed = { chatCompletions: new Set<string>(), webSocket: new Set<string>() };
 			if (endpoints.includes("ws:/responses")) listed.webSocket.add(modelId);
 			if (endpoints.includes("/chat/completions") && !endpoints.includes("/responses")) listed.chatCompletions.add(modelId);
-			return routesOf(current, listed).get(modelId);
+			return routesOf(current, listed, context).get(modelId);
 		},
-		canReplay(sessionId, route, target) {
+		canReplay(sessionId, route, target, context) {
 			if (fusion.liveRoute(sessionId) !== route || access.origin !== route.origin) return false;
-			const current = this.fusionModel(route);
+			const current = this.fusionModel(route, context);
 			return current?.id === target.model.id && current.api === target.model.api &&
 				clampThinkingLevel(current, target.thinkingLevel) === target.thinkingLevel;
 		},
@@ -528,6 +531,7 @@ function fusionModel(
 	auto: AutoEffort,
 ): ExtensionVirtualModel {
 	const webSocket = plainWebSocketModels(provider.catalogModels());
+	const resolve = (route: Route) => provider.fusionModel(route, effort.context);
 	return {
 		provider: id,
 		id: effort.id,
@@ -546,7 +550,7 @@ function fusionModel(
 			};
 			if (request.reason === "direct") {
 				const live = fusion.liveRoute(sessionId);
-				const model = (live && provider.fusionModel(live)) ?? request.previous?.model;
+				const model = (live && resolve(live)) ?? request.previous?.model;
 				if (model) return routed(model);
 			}
 			const [sample] = webSocket;
@@ -555,7 +559,7 @@ function fusionModel(
 			const auth = await ctx.modelRegistry.getApiKeyAndHeaders(sample);
 			if (!auth.ok) throw new Error(auth.error);
 			if (!auth.apiKey) throw new Error("Copilot Fusion requires a Copilot token");
-			const reachable = provider.fusionModels();
+			const reachable = provider.fusionModels(effort.context);
 			if (reachable.size === 0) throw new Error(NO_FUSION_MODEL);
 			const routeMessages = () => {
 				if (request.reason !== "user") return request.messages;
@@ -567,7 +571,7 @@ function fusionModel(
 			const checkEarly = decision?.checkEarly;
 			const chosen = await fusion.route({
 				checkEarly: checkEarly && (async (route) => {
-					const model = provider.fusionModel(route);
+					const model = resolve(route);
 					return !!model && checkEarly(model);
 				}),
 				sessionId,
@@ -577,10 +581,10 @@ function fusionModel(
 				userTurn: request.reason === "user",
 				// Every image in the context goes with the request, as the Copilot-Vision-Request header counts them.
 				hasImage: hasImages(request.messages),
-				reachable: (route) => provider.fusionModel(route) !== undefined,
+				reachable: (route) => resolve(route) !== undefined,
 				signal: request.signal,
 			});
-			const model = provider.fusionModel(chosen);
+			const model = resolve(chosen);
 			if (!model) throw new Error("Copilot Fusion routed the session to a model this credential no longer allows");
 			const selected = () => ctx.model?.provider === id && ctx.model.id === effort.id;
 			if (ctx.hasUI && request.reason === "user" && selected()) {
@@ -596,7 +600,7 @@ function fusionModel(
 				...target,
 				canWarmCache: () =>
 					selected() && ctx.thinkingLevel === thinkingLevel && ctx.sessionManager.getSessionId() === sessionId &&
-					fusion.canReuse(sessionId, chosen) && provider.canReplay(sessionId, chosen, target) && sameEffort(),
+					fusion.canReuse(sessionId, chosen) && provider.canReplay(sessionId, chosen, target, effort.context) && sameEffort(),
 			};
 		},
 	};
@@ -673,6 +677,11 @@ function discoveredModels(known: ReadonlySet<string>, limits: CatalogLimits): Mo
 
 function plainWebSocketModels(models: readonly Model<Api>[]): Model<Api>[] {
 	return models.filter((model) => hasApi(model, "openai-responses") && model.id.endsWith("-ws"));
+}
+
+function fusionVariant(models: readonly Model<Api>[], context: FusionContext) {
+	const byId = context === "long" ? new Map(models.map((model) => [model.id, model])) : undefined;
+	return (plain: Model<Api>) => byId?.get(`${plain.id}-long`) ?? plain;
 }
 
 function smallestLimits(models: readonly Model<Api>[]): FusionLimits {

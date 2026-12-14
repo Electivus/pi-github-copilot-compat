@@ -149,7 +149,7 @@ async function doctor() {
 }
 
 async function models() {
-	const expected = [haiku, `${haiku}-long`, "fusion", "fusion-high", `${luna}-ws`];
+	const expected = [haiku, `${haiku}-long`, "fusion", "fusion-high", "fusion-high-long", "fusion-long", `${luna}-ws`];
 	const rows = runCli("--list-models", provider).split("\n").map(line => line.trim().split(/\s+/));
 	assert.deepEqual(rows.filter(([name]) => name === provider).map(([, id]) => id).sort(), expected);
 	await session("haiku-5.5", [], async ({ rpc, models, state }) => {
@@ -194,9 +194,11 @@ async function effort() {
 		assert.equal((await rpc("get_state")).thinkingLevel, state.thinkingLevel);
 	});
 	await session(haiku, [], async ({ prompt, rpc }) => {
-		await rpc("set_model", { provider, modelId: "fusion" });
-		assert.equal((await prompt("Prove this sort is stable")).thinkingLevel, "max");
-		traffic(["/auto", "balance", true], decision, ["/chat/completions", haiku, "max"]);
+		for (const modelId of ["fusion", "fusion-long"]) {
+			await rpc("set_model", { provider, modelId });
+			assert.equal((await prompt("Prove this sort is stable")).thinkingLevel, "max");
+			traffic(["/auto", "balance", true], decision, ["/chat/completions", haiku, "max"]);
+		}
 	});
 }
 
@@ -231,18 +233,24 @@ async function fusion() {
 		assert.match(await prompt("/copilot-reroute"), /Select a Copilot Fusion model first/);
 		traffic();
 		const chat = ["/chat/completions", haiku, "medium"];
-		for (const [modelId, tier] of [["fusion", "balance"], ["fusion-high", "intelligence"]]) {
+		for (const [modelId, tier, target, window] of [
+			["fusion", "balance", haiku, 100000],
+			["fusion-long", "balance", `${haiku}-long`, 175000],
+			["fusion-high", "intelligence", haiku, 100000],
+			["fusion-high-long", "intelligence", `${haiku}-long`, 175000],
+		]) {
 			const route = ["/auto", tier, true];
 			await rpc("set_model", { provider, modelId });
-			assert.equal((await prompt("Start a task")).model, haiku);
+			assert.equal((await prompt("Start a task")).model, target);
+			assert.equal((await rpc("get_session_stats")).contextUsage.contextWindow, window);
 			traffic(route, chat);
-			await prompt("Explain the same task");
+			assert.equal((await prompt("Explain the same task")).model, target);
 			traffic(chat);
 			for (let i = 0; i < 2; i++) {
 				assert.match(await prompt("/copilot-reroute"), /choose again on the next user request/);
 				traffic();
 			}
-			assert.equal((await prompt("Change the task")).model, haiku);
+			assert.equal((await prompt("Change the task")).model, target);
 			traffic(route, chat);
 		}
 	});
